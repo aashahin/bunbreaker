@@ -1,0 +1,73 @@
+{
+  "name": "bunbreaker",
+  "version": "0.1.2",
+  "type": "module",
+  "description": "Bun-native fault isolation & circuit breaker library. Zero dependencies, Redis + SQLite + Memory stores, Bun.cron health probes, framework adapters.",
+  "license": "MIT",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./elysia": {
+      "types": "./dist/adapters/elysia.d.ts",
+      "import": "./dist/adapters/elysia.js",
+      "require": "./dist/adapters/elysia.cjs"
+    },
+    "./hono": {
+      "types": "./dist/adapters/hono.d.ts",
+      "import": "./dist/adapters/hono.js",
+      "require": "./dist/adapters/hono.cjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "bun run clean && bun run build"
+  },
+  "engines": {
+    "bun": ">=1.3.12"
+  },
+  "peerDependencies": {
+    "elysia": ">=1.0.0",
+    "hono": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "elysia": {
+      "optional": true
+    },
+    "hono": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "tsup": "^8.4.0",
+    "typescript": "^5.9.3"
+  },
+  "keywords": [
+    "bun",
+    "circuit-breaker",
+    "resilience",
+    "fault-tolerance",
+    "redis",
+    "sqlite",
+    "bunjs",
+    "elysia",
+    "hono"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aashahin/bunbreaker.git"
+  }
+}
