@@ -8,6 +8,14 @@ export interface WindowCounts {
   successes: number;
 }
 
+export interface StateReadOptions {
+  /**
+   * Allow stores to transition an expired OPEN state to HALF_OPEN while reading.
+   * Defaults to true.
+   */
+  allowAutoHalfOpen?: boolean;
+}
+
 /**
  * Contract for all circuit breaker state stores.
  *
@@ -19,7 +27,7 @@ export interface BreakerStore {
    * Get the current circuit state.
    * Returns CLOSED if no state has been recorded yet.
    */
-  getState(name: string): Promise<CircuitState>;
+  getState(name: string, options?: StateReadOptions): Promise<CircuitState>;
 
   /**
    * Set the circuit state, optionally with a TTL (in seconds).
@@ -28,7 +36,8 @@ export interface BreakerStore {
   setState(
     name: string,
     state: CircuitState,
-    ttl?: number
+    ttl?: number,
+    expectedState?: CircuitState
   ): Promise<boolean>;
 
   /**

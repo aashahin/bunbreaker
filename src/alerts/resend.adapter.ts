@@ -1,4 +1,5 @@
 import type { BreakerEvent } from "../types";
+import { fetchAlert, type AlertOptions } from "./fetch";
 
 /**
  * Resend email alert adapter.
@@ -13,20 +14,22 @@ import type { BreakerEvent } from "../types";
 export function resendAlert(
   apiKey: string,
   recipients: string[],
-  from: string = "bunbreaker@notifications.dev"
+  from: string = "bunbreaker@notifications.dev",
+  options?: AlertOptions
 ): (event: BreakerEvent) => Promise<void> {
   return async (event: BreakerEvent) => {
     // Only alert on circuit open events
     if (event.type !== "opened") return;
 
     const subject = `🔴 Circuit Breaker OPENED: ${event.name}`;
+    const circuitName = escapeHtml(event.name);
     const html = `
       <div style="font-family: system-ui, sans-serif; max-width: 600px; margin: 0 auto;">
         <h2 style="color: #dc2626;">⚠️ Circuit Breaker Alert</h2>
         <table style="width: 100%; border-collapse: collapse;">
           <tr>
             <td style="padding: 8px; font-weight: bold; border-bottom: 1px solid #e5e7eb;">Circuit</td>
-            <td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${event.name}</td>
+            <td style="padding: 8px; border-bottom: 1px solid #e5e7eb;">${circuitName}</td>
           </tr>
           <tr>
             <td style="padding: 8px; font-weight: bold; border-bottom: 1px solid #e5e7eb;">State</td>
@@ -48,7 +51,7 @@ export function resendAlert(
     `;
 
     try {
-      const response = await fetch("https://api.resend.com/emails", {
+      const response = await fetchAlert("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -60,7 +63,7 @@ export function resendAlert(
           subject,
           html,
         }),
-      });
+      }, options);
 
       if (!response.ok) {
         console.warn(
@@ -75,4 +78,13 @@ export function resendAlert(
       );
     }
   };
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }

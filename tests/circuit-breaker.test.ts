@@ -161,7 +161,9 @@ describe("CircuitBreaker", () => {
         // Expected
       }
 
-      const result = await breaker.execute(async () => "should not reach");
+      const result = await breaker.execute(async () => ({
+        status: "should not reach",
+      }));
       expect(result).toEqual({ status: "queued" });
     });
 
@@ -252,13 +254,13 @@ describe("CircuitBreaker", () => {
 
       const payload = { orderId: "ord_123" };
       const result = await breaker.execute(
-        async () => "should not reach",
+        async () => ({ status: "should not reach" }),
         payload
       );
 
       expect(result).toEqual({ status: "queued" });
       const [event] = queue.fetchPending("payment-api", 10);
-      expect(JSON.parse(event.payload)).toEqual(payload);
+      expect(JSON.parse(event!.payload)).toEqual(payload);
     });
 
     test("should still execute fallback if queue serialization fails", async () => {
@@ -299,7 +301,7 @@ describe("CircuitBreaker", () => {
       circular.self = circular;
 
       const result = await breaker.execute(
-        async () => "should not reach",
+        async () => ({ status: "should not reach" }),
         circular
       );
 
@@ -405,7 +407,7 @@ describe("CircuitBreaker", () => {
 
       // Second request should go to fallback immediately
       const fallbackResult = await breaker.execute(
-        async () => "should not reach"
+        async () => ({ status: "should not reach" })
       );
       expect(fallbackResult).toEqual({ status: "fallback" });
 

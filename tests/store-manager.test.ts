@@ -202,5 +202,109 @@ describe("StoreManager", () => {
       expect(redisResetCalls).toBeGreaterThan(0);
       expect(redisIncrementCalls).toBe(0);
     });
+
+    test("should preserve Redis CAS version when serving Redis-origin memory cache", async () => {
+      const memoryStore = new MemoryStore(7000);
+      const sqliteStore = new SQLiteStore(":memory:");
+      let observedVersion: number | null = null;
+      const redisStore = {
+        observeVersion: (_name: string, version: number) => {
+          observedVersion = version;
+        },
+        setStateIfFresh: async () => observedVersion === 123,
+      } as unknown as RedisStore;
+      const storeManager = new StoreManager(redisStore, sqliteStore, memoryStore);
+
+      memoryStore.updateCache("test", CircuitState.OPEN, null, 123, "redis");
+
+      expect(await storeManager.getState("test")).toBe(CircuitState.OPEN);
+      expect(await storeManager.setState("test", CircuitState.CLOSED)).toBe(true);
+      expect(observedVersion as number | null).toBe(123);
+    });
+
+    test("should fall back quickly when Redis state transition hangs", async () => {
+      const memoryStore = new MemoryStore(7000);
+      const sqliteStore = new SQLiteStore(":memory:");
+      const redisStore = {
+        setStateIfFresh: async () => new Promise<boolean>(() => {}),
+      } as unknown as RedisStore;
+      const storeManager = new StoreManager(redisStore, sqliteStore, memoryStore);
+
+      const start = Date.now();
+      await expect(
+        storeManager.setState("test", CircuitState.OPEN, 60)
+      ).resolves.toBe(true);
+
+      expect(Date.now() - start).toBeLessThan(1000);
+      expect(await memoryStore.getState("test")).toBe(CircuitState.OPEN);
+      expect(storeManager.getStoreHealth().redis.open).toBe(true);
+    });
+
+    test("should accept a recovered Redis store after startup fallback", async () => {
+      const { storeManager } = createTestManager();
+      let closed = false;
+      const redisStore = {
+        close: () => {
+          closed = true;
+        },
+        getState: async () => CircuitState.OPEN,
+      } as unknown as RedisStore;
+
+      expect(storeManager.getStoreHealth().currentLayer).toBe("sqlite");
+
+      await storeManager.setRedisStore(redisStore);
+
+      expect(storeManager.getStoreHealth().currentLayer).toBe("redis");
+      expect(await storeManager.getState("test")).toBe(CircuitState.OPEN);
+
+      await storeManager.setRedisStore(null);
+      expect(closed).toBe(true);
+      expect(storeManager.getStoreHealth().currentLayer).toBe("sqlite");
+    });
+
+    test("should hydrate fallback OPEN state into recovered Redis", async () => {
+      const { storeManager } = createTestManager();
+      await storeManager.setState("test", CircuitState.OPEN, 60);
+
+      let redisState: CircuitState = CircuitState.CLOSED;
+      let hydratedTtl: number | undefined;
+      const redisStore = {
+        getState: async () => redisState,
+        setState: async (_name: string, state: CircuitState, ttl?: number) => {
+          redisState = state;
+          hydratedTtl = ttl;
+          return true;
+        },
+      } as unknown as RedisStore;
+
+      await storeManager.setRedisStore(redisStore, ["test"]);
+
+      expect(redisState as CircuitState).toBe(CircuitState.OPEN);
+      expect(hydratedTtl).toBeGreaterThan(0);
+      expect(await storeManager.getState("test")).toBe(CircuitState.OPEN);
+    });
+
+    test("should prefer memory snapshot when SQLite recently failed during Redis recovery", async () => {
+      const { storeManager, memoryStore, sqliteStore } = createTestManager();
+      await sqliteStore.setState("test", CircuitState.CLOSED);
+      await memoryStore.setState("test", CircuitState.OPEN, 60);
+      sqliteStore.incrementFailure = async () => {
+        throw new Error("sqlite unavailable");
+      };
+      await storeManager.incrementFailure("other-service", 60);
+
+      let redisState: CircuitState = CircuitState.CLOSED;
+      const redisStore = {
+        getState: async () => redisState,
+        setState: async (_name: string, state: CircuitState) => {
+          redisState = state;
+          return true;
+        },
+      } as unknown as RedisStore;
+
+      await storeManager.setRedisStore(redisStore, ["test"]);
+
+      expect(redisState as CircuitState).toBe(CircuitState.OPEN);
+    });
   });
 });

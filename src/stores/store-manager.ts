@@ -1,6 +1,6 @@
 import { CircuitState } from "../types";
 import type { StoreHealth } from "../types";
-import type { BreakerStore, WindowCounts } from "./store.interface";
+import type { BreakerStore, StateReadOptions, WindowCounts } from "./store.interface";
 import { RedisStore } from "./redis.store";
 import { SQLiteStore } from "./sqlite.store";
 import { MemoryStore } from "./memory.store";
@@ -29,6 +29,8 @@ export class StoreManager implements BreakerStore {
   private redisRecoveryTime = 0;
   private lastSQLiteError = false;
   private readonly pendingRedisResets = new Set<string>();
+  private readonly probeGatedBreakers = new Set<string>();
+  private closed = false;
 
   constructor(
     redisStore: RedisStore | null,
@@ -40,48 +42,71 @@ export class StoreManager implements BreakerStore {
     this.memoryStore = memoryStore;
   }
 
-  async getState(name: string): Promise<CircuitState> {
+  async getState(
+    name: string,
+    options: StateReadOptions = {}
+  ): Promise<CircuitState> {
+    this.assertOpen();
+    const allowAutoHalfOpen =
+      options.allowAutoHalfOpen ?? !this.probeGatedBreakers.has(name);
+
     // Check memory cache first (cache-aside pattern)
-    if (this.memoryStore.hasFreshEntry(name)) {
-      return this.memoryStore.getState(name);
+    if (this.memoryStore.hasFreshEntry(name, { allowAutoHalfOpen })) {
+      const redisVersion = this.memoryStore.getRedisVersion(name);
+      if (redisVersion !== null) {
+        this.redisStore?.observeVersion(name, redisVersion);
+      }
+      return this.memoryStore.getState(name, { allowAutoHalfOpen });
     }
 
     return this.withFallback(
       async () => {
         if (!this.redisStore) throw new Error("No Redis");
-        const state = await this.redisStore.getState(name);
+        const state = await this.redisStore.getState(name, { allowAutoHalfOpen });
         return state;
       },
       async () => {
-        const state = await this.sqliteStore.getState(name);
+        const state = await this.sqliteStore.getState(name, { allowAutoHalfOpen });
         // Cache the SQLite result in MemoryStore so subsequent reads
         // within the TTL don't hit SQLite again (M7 fix).
         this.memoryStore.updateCache(name, state);
         return state;
       },
-      () => this.memoryStore.getState(name)
+      () => this.memoryStore.getState(name, { allowAutoHalfOpen })
     );
   }
 
   async setState(
     name: string,
     state: CircuitState,
-    ttl?: number
+    ttl?: number,
+    expectedState?: CircuitState
   ): Promise<boolean> {
-    if (this.redisStore) {
+    this.assertOpen();
+
+    if (
+      this.redisStore &&
+      (!this.redisCircuitOpen || Date.now() >= this.redisRecoveryTime)
+    ) {
+      if (this.redisCircuitOpen) {
+        this.redisCircuitOpen = false;
+      }
+
       let redisApplied: boolean | null = null;
       try {
-        // State transitions must not be raced with a local timeout: Redis
-        // commands cannot be cancelled, so a timed-out transition could still
-        // commit later and diverge from local fallback state.
-        redisApplied = await this.redisStore.setStateIfFresh(name, state, ttl);
+        redisApplied = await this.raceWithTimeout(
+          () => this.redisStore!.setStateIfFresh(
+            name,
+            state,
+            ttl,
+            undefined,
+            expectedState
+          ),
+          REDIS_TIMEOUT_MS
+        );
         this.redisFailures = 0;
       } catch {
-        this.redisFailures++;
-        if (this.redisFailures >= REDIS_META_THRESHOLD) {
-          this.redisCircuitOpen = true;
-          this.redisRecoveryTime = Date.now() + REDIS_META_RESET_SECS * 1000;
-        }
+        this.recordRedisFailure(true);
       }
 
       if (redisApplied === false) {
@@ -99,8 +124,17 @@ export class StoreManager implements BreakerStore {
       }
     }
 
-    // Always update memory immediately
-    await this.memoryStore.setState(name, state, ttl);
+    // Always update memory immediately. In fallback mode, MemoryStore owns the
+    // in-process CAS decision so duplicate transitions do not emit repeatedly.
+    const memoryApplied = await this.memoryStore.setState(
+      name,
+      state,
+      ttl,
+      expectedState
+    );
+    if (!memoryApplied) {
+      return false;
+    }
 
     // SQLite is persistent fallback, but failures must not break callers.
     await this.trySQLite(() => this.sqliteStore.setState(name, state, ttl));
@@ -108,6 +142,8 @@ export class StoreManager implements BreakerStore {
   }
 
   async incrementFailure(name: string, windowSecs: number): Promise<number> {
+    this.assertOpen();
+
     // Always write to Memory + SQLite for consistency during failover.
     // This ensures that when Redis goes down, SQLite already has accurate
     // failure counts instead of stale data (H4 fix).
@@ -137,6 +173,8 @@ export class StoreManager implements BreakerStore {
   }
 
   async resetFailures(name: string): Promise<void> {
+    this.assertOpen();
+
     if (this.redisStore) {
       try {
         await this.redisStore.resetFailures(name);
@@ -144,11 +182,7 @@ export class StoreManager implements BreakerStore {
         this.pendingRedisResets.delete(name);
       } catch {
         this.pendingRedisResets.add(name);
-        this.redisFailures++;
-        if (this.redisFailures >= REDIS_META_THRESHOLD) {
-          this.redisCircuitOpen = true;
-          this.redisRecoveryTime = Date.now() + REDIS_META_RESET_SECS * 1000;
-        }
+        this.recordRedisFailure();
       }
     }
 
@@ -158,6 +192,8 @@ export class StoreManager implements BreakerStore {
   }
 
   async incrementSuccess(name: string, windowSecs: number): Promise<void> {
+    this.assertOpen();
+
     // Always update memory + SQLite
     await this.memoryStore.incrementSuccess(name, windowSecs);
     await this.trySQLite(() => this.sqliteStore.incrementSuccess(name, windowSecs));
@@ -172,6 +208,8 @@ export class StoreManager implements BreakerStore {
   }
 
   async getWindowCounts(name: string, windowSecs: number): Promise<WindowCounts> {
+    this.assertOpen();
+
     if (this.redisStore) {
       await this.flushPendingRedisReset(name);
       if (this.pendingRedisResets.has(name)) {
@@ -221,12 +259,7 @@ export class StoreManager implements BreakerStore {
       return result;
     } catch {
       // Redis failed or timed out
-      this.redisFailures++;
-      if (this.redisFailures >= REDIS_META_THRESHOLD) {
-        this.redisCircuitOpen = true;
-        this.redisRecoveryTime =
-          Date.now() + REDIS_META_RESET_SECS * 1000;
-      }
+      this.recordRedisFailure();
       return this.trySQLiteOrMemory(sqliteFn, memoryFn);
     }
   }
@@ -249,11 +282,7 @@ export class StoreManager implements BreakerStore {
       this.redisFailures = 0;
       return result;
     } catch {
-      this.redisFailures++;
-      if (this.redisFailures >= REDIS_META_THRESHOLD) {
-        this.redisCircuitOpen = true;
-        this.redisRecoveryTime = Date.now() + REDIS_META_RESET_SECS * 1000;
-      }
+      this.recordRedisFailure();
       return null;
     }
   }
@@ -293,11 +322,15 @@ export class StoreManager implements BreakerStore {
       this.redisFailures = 0;
       this.redisCircuitOpen = false;
     } catch {
-      this.redisFailures++;
-      if (this.redisFailures >= REDIS_META_THRESHOLD) {
-        this.redisCircuitOpen = true;
-        this.redisRecoveryTime = Date.now() + REDIS_META_RESET_SECS * 1000;
-      }
+      this.recordRedisFailure();
+    }
+  }
+
+  private recordRedisFailure(forceOpen: boolean = false): void {
+    this.redisFailures++;
+    if (forceOpen || this.redisFailures >= REDIS_META_THRESHOLD) {
+      this.redisCircuitOpen = true;
+      this.redisRecoveryTime = Date.now() + REDIS_META_RESET_SECS * 1000;
     }
   }
 
@@ -348,6 +381,8 @@ export class StoreManager implements BreakerStore {
    * Get current store health status.
    */
   getStoreHealth(): StoreHealth {
+    this.assertOpen();
+
     let currentLayer: StoreHealth["currentLayer"];
 
     if (this.redisStore && !this.redisCircuitOpen) {
@@ -372,14 +407,60 @@ export class StoreManager implements BreakerStore {
    * Get the underlying Redis store (for distributed lock operations).
    */
   getRedisStore(): RedisStore | null {
+    this.assertOpen();
+
     if (this.redisCircuitOpen) return null;
     return this.redisStore;
+  }
+
+  /**
+   * Install or replace the Redis store after startup reconnect succeeds.
+   */
+  async setRedisStore(
+    redisStore: RedisStore | null,
+    breakerNames: Iterable<string> = []
+  ): Promise<void> {
+    this.assertOpen();
+
+    const snapshots = redisStore
+      ? await this.snapshotFallbackStates(breakerNames)
+      : [];
+
+    if (this.redisStore && this.redisStore !== redisStore) {
+      this.redisStore.close();
+    }
+
+    this.redisStore = redisStore;
+    this.redisFailures = 0;
+    this.redisCircuitOpen = false;
+    this.redisRecoveryTime = 0;
+    this.pendingRedisResets.clear();
+
+    if (redisStore) {
+      await this.hydrateRedisFromFallback(redisStore, snapshots);
+    }
+  }
+
+  /**
+   * Require a successful registered health probe before this breaker can move
+   * from OPEN to HALF_OPEN after resetTimeoutSecs expires.
+   */
+  setProbeGate(name: string, required: boolean): void {
+    this.assertOpen();
+
+    if (required) {
+      this.probeGatedBreakers.add(name);
+    } else {
+      this.probeGatedBreakers.delete(name);
+    }
   }
 
   /**
    * Get the underlying SQLite store (for audit/queue operations).
    */
   getSQLiteStore(): SQLiteStore {
+    this.assertOpen();
+
     return this.sqliteStore;
   }
 
@@ -387,6 +468,8 @@ export class StoreManager implements BreakerStore {
    * Get the underlying Memory store.
    */
   getMemoryStore(): MemoryStore {
+    this.assertOpen();
+
     return this.memoryStore;
   }
 
@@ -394,7 +477,101 @@ export class StoreManager implements BreakerStore {
    * Close all store connections.
    */
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.redisStore?.close();
     this.sqliteStore.close();
+  }
+
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new Error("bunbreaker store manager has been shut down");
+    }
+  }
+
+  private async snapshotFallbackStates(
+    breakerNames: Iterable<string>
+  ): Promise<Array<{ name: string; state: CircuitState; ttl?: number }>> {
+    const snapshots: Array<{ name: string; state: CircuitState; ttl?: number }> = [];
+
+    for (const name of breakerNames) {
+      const options = {
+        allowAutoHalfOpen: !this.probeGatedBreakers.has(name),
+      };
+      const memorySnapshot = this.memoryStore.getStateSnapshot(name, options);
+      const snapshot = this.lastSQLiteError
+        ? memorySnapshot ?? this.getSQLiteStateSnapshot(name, options)
+        : this.getSQLiteStateSnapshot(name, options) ?? memorySnapshot;
+
+      if (!snapshot) continue;
+
+      const ttl =
+        snapshot.state === CircuitState.OPEN && snapshot.resetAt !== null
+          ? Math.max(1, Math.ceil((snapshot.resetAt - Date.now()) / 1000))
+          : undefined;
+
+      snapshots.push({ name, state: snapshot.state, ttl });
+    }
+
+    return snapshots;
+  }
+
+  private getSQLiteStateSnapshot(
+    name: string,
+    options: StateReadOptions
+  ): { state: CircuitState; resetAt: number | null } | null {
+    try {
+      this.lastSQLiteError = false;
+      return this.sqliteStore.getStateSnapshot(name, options);
+    } catch {
+      this.lastSQLiteError = true;
+      return null;
+    }
+  }
+
+  private async hydrateRedisFromFallback(
+    redisStore: RedisStore,
+    snapshots: Array<{ name: string; state: CircuitState; ttl?: number }>
+  ): Promise<void> {
+    for (const snapshot of snapshots) {
+      try {
+        const redisState = await redisStore.getState(snapshot.name, {
+          allowAutoHalfOpen: false,
+        });
+        const reconciledState = moreRestrictiveState(
+          snapshot.state,
+          redisState
+        );
+
+        if (reconciledState === redisState) continue;
+
+        await redisStore.setState(
+          snapshot.name,
+          reconciledState,
+          reconciledState === CircuitState.OPEN ? snapshot.ttl : undefined
+        );
+      } catch {
+        this.recordRedisFailure(true);
+        return;
+      }
+    }
+  }
+}
+
+function moreRestrictiveState(
+  left: CircuitState,
+  right: CircuitState
+): CircuitState {
+  return stateRank(left) >= stateRank(right) ? left : right;
+}
+
+function stateRank(state: CircuitState): number {
+  switch (state) {
+    case CircuitState.OPEN:
+      return 3;
+    case CircuitState.HALF_OPEN:
+      return 2;
+    case CircuitState.CLOSED:
+      return 1;
   }
 }

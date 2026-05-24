@@ -30,6 +30,7 @@ export class HealthProbeScheduler {
    */
   registerProbe(name: string, config: ProbeConfig): void {
     this.probes.set(name, config);
+    this.store.setProbeGate(name, config.gateHalfOpen !== false);
   }
 
   /**
@@ -53,6 +54,7 @@ export class HealthProbeScheduler {
       this.cronJob = Bun.cron(schedule, async () => {
         await this.runProbes();
       });
+      (this.cronJob as { unref?: () => void }).unref?.();
     } catch (err) {
       // Invalid cron expression should not crash the entire application.
       // Health probes will simply not run, but circuit breaking still works.
@@ -70,7 +72,9 @@ export class HealthProbeScheduler {
   private async runProbes(): Promise<void> {
     const probePromises = Array.from(this.probes.entries()).map(
       async ([name, probeConfig]) => {
-        const state = await this.store.getState(name);
+        const state = await this.store.getState(name, {
+          allowAutoHalfOpen: false,
+        });
 
         if (state !== CircuitState.OPEN) {
           return; // Only probe OPEN circuits
@@ -80,7 +84,12 @@ export class HealthProbeScheduler {
 
         if (healthy) {
           // Transition to HALF_OPEN — the next real request becomes the trial
-          const transitioned = await this.store.setState(name, CircuitState.HALF_OPEN);
+          const transitioned = await this.store.setState(
+            name,
+            CircuitState.HALF_OPEN,
+            undefined,
+            CircuitState.OPEN
+          );
           if (!transitioned) return;
 
           // Log the probe-triggered transition

@@ -5,7 +5,12 @@ import { SQLiteStore } from "../src/stores/sqlite.store";
 import { MemoryStore } from "../src/stores/memory.store";
 import { BreakerEventEmitter } from "../src/events/emitter";
 import { LocalEventQueue } from "../src/fallback/queue";
-import { CircuitOpenError, BreakerTimeoutError, CircuitState } from "../src/types";
+import {
+  BreakerTimeoutError,
+  CapacityExceededError,
+  CircuitOpenError,
+  CircuitState,
+} from "../src/types";
 
 function createTestBreaker(overrides: Record<string, unknown> = {}) {
   const sqliteStore = new SQLiteStore(":memory:");
@@ -44,7 +49,7 @@ describe("Capacity semaphore", () => {
       await breaker.execute(() => Promise.resolve("c"));
       throw new Error("should have thrown");
     } catch (err) {
-      expect(err).toBeInstanceOf(CircuitOpenError);
+      expect(err).toBeInstanceOf(CapacityExceededError);
     }
 
     // Wait for the slow ones to complete
@@ -81,10 +86,14 @@ describe("Capacity semaphore", () => {
   });
 
   it("should use fallback when at capacity and fallback is configured", async () => {
+    let fallbackError: unknown;
     const { breaker } = createTestBreaker({
       capacity: 1,
       timeoutMs: 500,
-      fallback: async () => "fallback-result",
+      fallback: async (err: unknown) => {
+        fallbackError = err;
+        return "fallback-result";
+      },
     });
 
     // Fill capacity
@@ -95,6 +104,7 @@ describe("Capacity semaphore", () => {
     // At capacity — should use fallback
     const result = await breaker.execute(() => Promise.resolve("fast"));
     expect(result).toBe("fallback-result");
+    expect(fallbackError).toBeInstanceOf(CapacityExceededError);
 
     // Wait for slow to finish
     await slow;
@@ -151,6 +161,42 @@ describe("Capacity semaphore", () => {
     expect(queue.pendingCount("test")).toBe(0);
 
     await slow;
+  });
+
+  it("should emit capacity_rejected when at capacity", async () => {
+    const { breaker, emitter } = createTestBreaker({ capacity: 1, timeoutMs: 500 });
+    const events: string[] = [];
+    emitter.on("*", (event) => {
+      events.push(event.type);
+    });
+
+    const slow = breaker.execute(
+      () => new Promise((resolve) => setTimeout(() => resolve("ok"), 200))
+    );
+
+    await expect(
+      breaker.execute(() => Promise.resolve("rejected"))
+    ).rejects.toBeInstanceOf(CapacityExceededError);
+
+    await slow;
+    expect(events).toContain("capacity_rejected");
+  });
+
+  it("should release capacity when execute() times out even if work never settles", async () => {
+    const { breaker } = createTestBreaker({ capacity: 1, timeoutMs: 25 });
+
+    const slow = breaker.execute(
+      () =>
+        new Promise(() => {
+          // Never settles; capacity must still be released at breaker timeout.
+        })
+    );
+
+    await expect(slow).rejects.toBeInstanceOf(BreakerTimeoutError);
+
+    await expect(
+      breaker.execute(() => Promise.resolve("after-release"))
+    ).resolves.toBe("after-release");
   });
 
   it("should throw if capacity is 0 or negative", () => {
@@ -263,6 +309,47 @@ describe("Enabled kill-switch", () => {
     }
   });
 
+  it("should toggle enabled state at runtime", async () => {
+    const { breaker, storeManager } = createTestBreaker({ enabled: true });
+
+    await storeManager.setState("test", CircuitState.OPEN, 60);
+
+    await expect(
+      breaker.execute(() => Promise.resolve("blocked"))
+    ).rejects.toBeInstanceOf(CircuitOpenError);
+
+    breaker.setEnabled(false);
+    await expect(
+      breaker.execute(() => Promise.resolve("bypassed"))
+    ).resolves.toBe("bypassed");
+
+    breaker.setEnabled(true);
+    await expect(
+      breaker.execute(() => Promise.resolve("blocked-again"))
+    ).rejects.toBeInstanceOf(CircuitOpenError);
+    expect(breaker.config.enabled).toBe(true);
+  });
+
+  it("should expose an immutable validated config snapshot", () => {
+    const original = {
+      failureThreshold: 5,
+      windowSecs: 60,
+      resetTimeoutSecs: 30,
+      timeoutMs: 1000,
+      retry: { retries: 1 },
+    };
+    const { breaker } = createTestBreaker(original);
+
+    original.timeoutMs = 1;
+    original.retry.retries = 99;
+
+    expect(breaker.config.timeoutMs).toBe(1000);
+    expect(breaker.config.retry?.retries).toBe(1);
+    expect(() => {
+      (breaker.config as { timeoutMs: number }).timeoutMs = 1;
+    }).toThrow();
+  });
+
   it("should NOT apply timeout when disabled via execute()", async () => {
     // Breaker has 100ms timeout but is disabled — timeout must not fire
     const { breaker } = createTestBreaker({ enabled: false, timeoutMs: 100 });
@@ -356,7 +443,7 @@ describe("executeSelfTimed", () => {
       await breaker.executeSelfTimed(() => Promise.resolve("rejected"));
       throw new Error("should have thrown");
     } catch (err) {
-      expect(err).toBeInstanceOf(CircuitOpenError);
+      expect(err).toBeInstanceOf(CapacityExceededError);
     }
 
     await slow;
@@ -414,6 +501,9 @@ describe("numeric config validation", () => {
     expect(() => createTestBreaker({ failureThreshold: Number.NaN })).toThrow(
       "failureThreshold must be > 0"
     );
+    expect(() => createTestBreaker({ failureThreshold: 1.5 })).toThrow(
+      "failureThreshold must be > 0 and an integer"
+    );
   });
 
   it("should throw for invalid volumeThreshold", () => {
@@ -424,6 +514,28 @@ describe("numeric config validation", () => {
         volumeThreshold: 0,
       })
     ).toThrow("volumeThreshold must be > 0");
+    expect(() =>
+      createTestBreaker({
+        failureThreshold: undefined,
+        percentageThreshold: 50,
+        volumeThreshold: 2.5,
+      })
+    ).toThrow("volumeThreshold must be > 0 and an integer");
+  });
+
+  it("should throw for fractional timing and capacity config", () => {
+    expect(() => createTestBreaker({ timeoutMs: 1.5 })).toThrow(
+      "timeoutMs must be > 0 and an integer"
+    );
+    expect(() => createTestBreaker({ windowSecs: 1.5 })).toThrow(
+      "windowSecs must be > 0 and an integer"
+    );
+    expect(() => createTestBreaker({ resetTimeoutSecs: 1.5 })).toThrow(
+      "resetTimeoutSecs must be > 0 and an integer"
+    );
+    expect(() => createTestBreaker({ capacity: 1.5 })).toThrow(
+      "capacity must be > 0 and an integer"
+    );
   });
 
   it("should throw for invalid retry config", () => {
@@ -439,5 +551,17 @@ describe("numeric config validation", () => {
         },
       })
     ).toThrow("retry.maxTimeoutMs must be >= retry.minTimeoutMs");
+  });
+
+  it("should throw for invalid queue safety config", () => {
+    expect(() => createTestBreaker({ queueMaxPending: -1 })).toThrow(
+      "queueMaxPending must be an integer >= 0"
+    );
+    expect(() => createTestBreaker({ queueMaxPayloadBytes: 1.5 })).toThrow(
+      "queueMaxPayloadBytes must be an integer >= 0"
+    );
+    expect(() => createTestBreaker({ queuePendingTtlSecs: -1 })).toThrow(
+      "queuePendingTtlSecs must be an integer >= 0"
+    );
   });
 });

@@ -38,7 +38,11 @@ export interface RetryConfig {
   minTimeoutMs?: number;
   /** Maximum delay between retries in ms (default: 5000). */
   maxTimeoutMs?: number;
-  /** Maximum total wall-clock time for all retries in ms. */
+  /**
+   * Maximum total wall-clock time for all retries in ms.
+   * This is a hard budget: an in-flight attempt is stopped from the caller's
+   * perspective once the budget is exhausted.
+   */
   maxRetryTimeMs?: number;
   /**
    * Override per-error retryability. When provided, takes precedence
@@ -135,6 +139,26 @@ export interface BreakerConfig {
    */
   queueOnOpen?: boolean;
 
+  /**
+   * Maximum pending fallback-queue rows for this breaker. Defaults to 10_000.
+   * Set to 0 to disable queue capacity protection for this breaker.
+   */
+  queueMaxPending?: number;
+
+  /**
+   * Maximum serialized payload size in bytes before the payload is rejected
+   * from the fallback queue. Defaults to 262_144 bytes (256 KiB).
+   * Set to 0 to disable payload-size protection for this breaker.
+   */
+  queueMaxPayloadBytes?: number;
+
+  /**
+   * Maximum age for pending fallback-queue rows before they are purged on the
+   * next enqueue attempt. Defaults to 604_800 seconds (7 days).
+   * Set to 0 to disable pending-row expiry.
+   */
+  queuePendingTtlSecs?: number;
+
   /** Optional: retry configuration. When set, execute() retries before surfacing failure. */
   retry?: RetryConfig;
 
@@ -147,6 +171,12 @@ export interface BreakerConfig {
 export interface SQLiteConfig {
   /** Path to the SQLite database file. */
   path: string;
+
+  /**
+   * Seconds to retain audit transition events before deletion (default: 30 days = 2_592_000).
+   * Set to 0 to retain audit events forever.
+   */
+  auditRetentionSecs?: number;
 
   /** Seconds to retain delivered events before deletion (default: 7 days = 604_800). */
   deliveredRetentionSecs?: number;
@@ -161,6 +191,17 @@ export interface SQLiteConfig {
   purgeSchedule?: string;
 }
 
+export type CreateBreakerSQLiteConfig = Omit<SQLiteConfig, "path"> & {
+  /** Path to the SQLite database file (default: "./bunbreaker.db"). */
+  path?: string;
+
+  /**
+   * Allow startup to continue with in-memory SQLite if the configured path fails.
+   * Defaults to false so production deployments do not silently lose persistence.
+   */
+  allowInMemoryFallback?: boolean;
+};
+
 // ─── Health Probe Configuration ─────────────────────────────────────────────
 
 export interface ProbeConfig {
@@ -172,6 +213,12 @@ export interface ProbeConfig {
 
   /** Timeout in milliseconds (default: 3000). */
   timeoutMs?: number;
+
+  /**
+   * When true, a registered probe gates OPEN → HALF_OPEN recovery: the circuit
+   * stays OPEN after resetTimeoutSecs until the probe succeeds. Defaults to true.
+   */
+  gateHalfOpen?: boolean;
 }
 
 // ─── Event Replayer Configuration ───────────────────────────────────────────
@@ -188,6 +235,12 @@ export interface ReplayerConfig {
 
   /** Seconds before the distributed lock expires (default: 30). */
   lockTtlSecs: number;
+
+  /**
+   * Maximum milliseconds to wait for one replay handler invocation.
+   * Defaults to 30_000. Set to 0 to disable the handler timeout.
+   */
+  handlerTimeoutMs: number;
 }
 
 // ─── Create Breaker Configuration ───────────────────────────────────────────
@@ -196,8 +249,21 @@ export interface CreateBreakerConfig {
   /** Redis connection URL. Omit to use SQLite/Memory only. */
   redisUrl?: string;
 
+  /**
+   * Namespace prefix for Redis keys and Pub/Sub channel.
+   * Defaults to "bunbreaker". Set this when sharing Redis across apps,
+   * environments, or tenants.
+   */
+  redisKeyPrefix?: string;
+
+  /**
+   * Interval in milliseconds for retrying Redis initialization after startup
+   * failure. Defaults to 30_000. Set to 0 to disable startup reconnect.
+   */
+  redisReconnectIntervalMs?: number;
+
   /** SQLite store configuration. */
-  sqlite?: SQLiteConfig;
+  sqlite?: CreateBreakerSQLiteConfig;
 
   /** Cron expression for health probes — UTC (default: "* * * * *"). */
   probeSchedule?: string;
@@ -213,6 +279,7 @@ export type BreakerEvent =
   | { type: "closed"; name: string; ts: number }
   | { type: "half_open"; name: string; ts: number }
   | { type: "rejected"; name: string; ts: number }
+  | { type: "capacity_rejected"; name: string; capacity: number; ts: number }
   | { type: "fallback"; name: string; ts: number }
   | { type: "ignored_error"; name: string; reason: string; ts: number }
   | { type: "queue_error"; name: string; reason: string; ts: number }
@@ -243,9 +310,28 @@ export class CircuitOpenError extends Error {
   }
 }
 
+export class CapacityExceededError extends Error {
+  public readonly circuitName: string;
+  public readonly capacity: number;
+
+  constructor(name: string, capacity: number) {
+    super(`Circuit "${name}" capacity exceeded (${capacity} in flight)`);
+    this.name = "CapacityExceededError";
+    this.circuitName = name;
+    this.capacity = capacity;
+  }
+}
+
 export class BreakerTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`Operation timed out after ${timeoutMs}ms`);
     this.name = "BreakerTimeoutError";
+  }
+}
+
+export class BunbreakerShutdownError extends Error {
+  constructor() {
+    super("bunbreaker instance has been shut down");
+    this.name = "BunbreakerShutdownError";
   }
 }

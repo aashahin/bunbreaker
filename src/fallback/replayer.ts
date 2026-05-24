@@ -11,6 +11,7 @@ const DEFAULT_CONFIG: ReplayerConfig = {
   batchDelayMs: 1000,
   maxJitterMs: 5000,
   lockTtlSecs: 30,
+  handlerTimeoutMs: 30_000,
 };
 
 // Lua script for atomic lock release — prevents releasing another instance's lock
@@ -86,7 +87,7 @@ export class EventReplayer {
     if ((await this.store.getState(service)) !== CircuitState.CLOSED) return;
 
     // Layer 2: Distributed lock
-    const lockKey = `bunbreaker:replay-lock:${service}`;
+    const lockKey = this.redisLockKey(service);
     const lockValue = this.instanceId;
     const lockBackend = await this.acquireLock(
       service,
@@ -128,7 +129,7 @@ export class EventReplayer {
 
           try {
             const payload = JSON.parse(event.payload);
-            await handler(payload);
+            await this.runHandlerWithTimeout(() => handler(payload));
             this.queue.markDelivered(event.id);
           } catch (err) {
             // Log the error for debugging — includes both JSON.parse failures
@@ -350,6 +351,49 @@ export class EventReplayer {
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
+
+  private runHandlerWithTimeout(fn: () => Promise<void>): Promise<void> {
+    const timeoutMs = this.config.handlerTimeoutMs;
+    if (timeoutMs === 0) return fn();
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new ReplayHandlerTimeoutError(timeoutMs));
+        }
+      }, timeoutMs);
+
+      fn()
+        .then(() => {
+          clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        })
+        .catch((err) => {
+          clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+    });
+  }
+
+  private redisLockKey(service: string): string {
+    return this.store.getRedisStore()?.getKey(`replay-lock:${service}`)
+      ?? `bunbreaker:replay-lock:${service}`;
+  }
+}
+
+class ReplayHandlerTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Replay handler timed out after ${timeoutMs}ms`);
+    this.name = "ReplayHandlerTimeoutError";
+  }
 }
 
 function validateReplayerConfig(config: ReplayerConfig): void {
@@ -385,6 +429,15 @@ function validateReplayerConfig(config: ReplayerConfig): void {
   ) {
     throw new Error(
       `[bunbreaker] Replayer: lockTtlSecs must be an integer > 0 (got ${config.lockTtlSecs})`
+    );
+  }
+
+  if (
+    !Number.isInteger(config.handlerTimeoutMs) ||
+    config.handlerTimeoutMs < 0
+  ) {
+    throw new Error(
+      `[bunbreaker] Replayer: handlerTimeoutMs must be an integer >= 0 (got ${config.handlerTimeoutMs})`
     );
   }
 }

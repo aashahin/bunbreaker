@@ -4,7 +4,7 @@ import { MemoryStore } from "../src/stores/memory.store";
 import { SQLiteStore } from "../src/stores/sqlite.store";
 import { StoreManager } from "../src/stores/store-manager";
 import { BreakerEventEmitter } from "../src/events/emitter";
-import { CircuitState } from "../src/types";
+import { BreakerTimeoutError, CircuitState } from "../src/types";
 import type { BreakerConfig } from "../src/types";
 
 function createTestSetup(configOverrides?: Partial<BreakerConfig>) {
@@ -174,5 +174,79 @@ describe("Retry integration", () => {
 
     const stats = breaker.getStats();
     expect(stats.retryCount).toBe(2);
+  });
+
+  test("execute should not retry generic timeouts by default", async () => {
+    let attempts = 0;
+    const { breaker } = createTestSetup({
+      timeoutMs: 20,
+      retry: {
+        retries: 3,
+        minTimeoutMs: 1,
+        maxTimeoutMs: 1,
+      },
+    });
+
+    await expect(
+      breaker.execute(async () => {
+        attempts++;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return "late";
+      })
+    ).rejects.toBeInstanceOf(BreakerTimeoutError);
+
+    expect(attempts).toBe(1);
+    expect(breaker.getStats().retryCount).toBe(0);
+  });
+
+  test("execute should retry generic timeouts when explicitly allowed", async () => {
+    let attempts = 0;
+    const { breaker } = createTestSetup({
+      timeoutMs: 20,
+      retry: {
+        retries: 2,
+        minTimeoutMs: 1,
+        maxTimeoutMs: 1,
+        shouldRetry: (err) => err instanceof BreakerTimeoutError,
+      },
+    });
+
+    await expect(
+      breaker.execute(async () => {
+        attempts++;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return "late";
+      })
+    ).rejects.toBeInstanceOf(BreakerTimeoutError);
+
+    expect(attempts).toBe(3);
+    expect(breaker.getStats().retryCount).toBe(2);
+  });
+
+  test("executeWithAbort should still retry abortable timeouts", async () => {
+    let attempts = 0;
+    const { breaker } = createTestSetup({
+      timeoutMs: 20,
+      retry: {
+        retries: 2,
+        minTimeoutMs: 1,
+        maxTimeoutMs: 1,
+      },
+    });
+
+    await expect(
+      breaker.executeWithAbort(
+        async (signal) =>
+          new Promise<string>((_resolve, reject) => {
+            attempts++;
+            signal.addEventListener("abort", () => {
+              reject(new DOMException("aborted", "AbortError"));
+            });
+          })
+      )
+    ).rejects.toBeInstanceOf(BreakerTimeoutError);
+
+    expect(attempts).toBe(3);
+    expect(breaker.getStats().retryCount).toBe(2);
   });
 });

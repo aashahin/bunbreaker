@@ -3,11 +3,21 @@ import type { CircuitBreaker } from "../circuit-breaker";
 import type { BreakerConfig } from "../types";
 import type { BunbreakerInstance } from "../index";
 
+export interface ElysiaBreakerHealthRoutesOptions {
+  healthPath?: string;
+  diagnosticsPath?: string;
+  diagnostics?: boolean;
+}
+
+export interface ElysiaBreakerOptions {
+  healthRoutes?: boolean | ElysiaBreakerHealthRoutesOptions;
+}
+
 /**
  * ElysiaJS adapter for bunbreaker.
  *
  * Injects a `breaker` helper into the Elysia handler context via derive().
- * Also exposes a GET /health/circuits endpoint returning current circuit status.
+ * Optional health/diagnostics routes can be enabled with `healthRoutes`.
  *
  * ```ts
  * import { Elysia } from "elysia";
@@ -25,8 +35,12 @@ import type { BunbreakerInstance } from "../index";
  *   });
  * ```
  */
-export function elysiaBreaker(cb: BunbreakerInstance) {
-  return new Elysia({ name: "bunbreaker" })
+export function elysiaBreaker(
+  cb: BunbreakerInstance,
+  options: ElysiaBreakerOptions = {}
+) {
+  const healthRoutes = normalizeHealthRoutes(options.healthRoutes);
+  let app = new Elysia({ name: "bunbreaker" })
     .derive(() => ({
       breaker: {
         /**
@@ -36,11 +50,39 @@ export function elysiaBreaker(cb: BunbreakerInstance) {
           return cb.for(name, config);
         },
       },
-    }))
-    .get("/health/circuits", () => {
+    }));
+
+  if (healthRoutes) {
+    app = app.get(healthRoutes.healthPath, () => {
       return cb.health();
-    })
-    .get("/health/circuits/diagnostics", async () => {
-      return cb.diagnostics();
     });
+
+    if (healthRoutes.diagnostics) {
+      app = app.get(healthRoutes.diagnosticsPath, async () => {
+        return cb.diagnostics();
+      });
+    }
+  }
+
+  return app;
+}
+
+function normalizeHealthRoutes(
+  healthRoutes: ElysiaBreakerOptions["healthRoutes"]
+): Required<ElysiaBreakerHealthRoutesOptions> | null {
+  if (!healthRoutes) return null;
+  if (healthRoutes === true) {
+    return {
+      healthPath: "/health/circuits",
+      diagnosticsPath: "/health/circuits/diagnostics",
+      diagnostics: true,
+    };
+  }
+
+  return {
+    healthPath: healthRoutes.healthPath ?? "/health/circuits",
+    diagnosticsPath:
+      healthRoutes.diagnosticsPath ?? "/health/circuits/diagnostics",
+    diagnostics: healthRoutes.diagnostics ?? true,
+  };
 }

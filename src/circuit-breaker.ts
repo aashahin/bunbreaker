@@ -1,6 +1,7 @@
 import {
   CircuitState,
   CircuitOpenError,
+  CapacityExceededError,
   BreakerTimeoutError,
   type BreakerConfig,
   type BreakerContext,
@@ -10,7 +11,11 @@ import type { StoreManager } from "./stores/store-manager";
 import type { BreakerEventEmitter } from "./events/emitter";
 import type { LocalEventQueue } from "./fallback/queue";
 import { classifyError } from "./classification/error-classifier";
-import { executeWithRetry, buildRetryContext } from "./retry";
+import {
+  executeWithRetry,
+  buildRetryContext,
+  type RetryAttemptContext,
+} from "./retry";
 
 // ─── Diagnostics Stats ─────────────────────────────────────────────────────
 
@@ -29,6 +34,10 @@ export interface BreakerStats {
 
 type ErrorClassifier = NonNullable<BreakerConfig["errorClassifier"]>;
 
+const DEFAULT_QUEUE_MAX_PENDING = 10_000;
+const DEFAULT_QUEUE_MAX_PAYLOAD_BYTES = 256 * 1024;
+const DEFAULT_QUEUE_PENDING_TTL_SECS = 604_800;
+
 /**
  * Core circuit breaker state machine.
  *
@@ -43,13 +52,15 @@ type ErrorClassifier = NonNullable<BreakerConfig["errorClassifier"]>;
  */
 export class CircuitBreaker {
   public readonly name: string;
-  public readonly config: BreakerConfig;
+  private readonly _config: BreakerConfig;
+  private _publicConfig: Readonly<BreakerConfig>;
   private readonly store: StoreManager;
   private readonly emitter: BreakerEventEmitter;
   private readonly queue: LocalEventQueue | null;
   private readonly errorClassifierFn: (err: unknown) => ClassifiedError;
   private readonly isPercentageMode: boolean;
-  private readonly isEnabled: boolean;
+  private readonly assertActive: () => void;
+  private enabled: boolean;
 
   // HALF_OPEN trial slot — only one request at a time.
   // NOTE: This is a per-process guarantee, not distributed. In multi-instance
@@ -79,19 +90,25 @@ export class CircuitBreaker {
     config: BreakerConfig,
     store: StoreManager,
     emitter: BreakerEventEmitter,
-    queue: LocalEventQueue | null = null
+    queue: LocalEventQueue | null = null,
+    assertActive: () => void = () => {}
   ) {
     this.name = name;
-    this.config = config;
+    this._config = cloneBreakerConfig(config);
+    this.enabled = config.enabled !== false;
+    this._publicConfig = freezeBreakerConfig({
+      ...this._config,
+      enabled: this.enabled,
+    });
     this.store = store;
     this.emitter = emitter;
     this.queue = queue;
-    this.errorClassifierFn = config.errorClassifier ?? classifyError;
-    this.isEnabled = config.enabled !== false;
+    this.assertActive = assertActive;
+    this.errorClassifierFn = this._config.errorClassifier ?? classifyError;
 
     // ── Config validation ─────────────────────────────────────────────
-    const hasAbsolute = config.failureThreshold !== undefined;
-    const hasPercentage = config.percentageThreshold !== undefined;
+    const hasAbsolute = this._config.failureThreshold !== undefined;
+    const hasPercentage = this._config.percentageThreshold !== undefined;
 
     if (!hasAbsolute && !hasPercentage) {
       throw new Error(
@@ -105,7 +122,7 @@ export class CircuitBreaker {
       );
     }
 
-    if (hasPercentage && config.volumeThreshold === undefined) {
+    if (hasPercentage && this._config.volumeThreshold === undefined) {
       throw new Error(
         `[bunbreaker] Breaker "${name}": percentageThreshold requires volumeThreshold`
       );
@@ -113,61 +130,63 @@ export class CircuitBreaker {
 
     if (
       hasAbsolute &&
-      !isPositiveFiniteNumber(config.failureThreshold)
+      !isPositiveFiniteInteger(this._config.failureThreshold)
     ) {
       throw new Error(
-        `[bunbreaker] Breaker "${name}": failureThreshold must be > 0 (got ${config.failureThreshold})`
+        `[bunbreaker] Breaker "${name}": failureThreshold must be > 0 and an integer (got ${this._config.failureThreshold})`
       );
     }
 
     if (
       hasPercentage &&
       (
-        !Number.isFinite(config.percentageThreshold) ||
-        config.percentageThreshold! < 0 ||
-        config.percentageThreshold! > 100
+        !Number.isFinite(this._config.percentageThreshold) ||
+        this._config.percentageThreshold! < 0 ||
+        this._config.percentageThreshold! > 100
       )
     ) {
       throw new Error(
-        `[bunbreaker] Breaker "${name}": percentageThreshold must be 0–100 (got ${config.percentageThreshold})`
+        `[bunbreaker] Breaker "${name}": percentageThreshold must be 0–100 (got ${this._config.percentageThreshold})`
       );
     }
 
-    if (hasPercentage && !isPositiveFiniteNumber(config.volumeThreshold)) {
+    if (hasPercentage && !isPositiveFiniteInteger(this._config.volumeThreshold)) {
       throw new Error(
-        `[bunbreaker] Breaker "${name}": volumeThreshold must be > 0 (got ${config.volumeThreshold})`
+        `[bunbreaker] Breaker "${name}": volumeThreshold must be > 0 and an integer (got ${this._config.volumeThreshold})`
       );
     }
 
-    if (!isPositiveFiniteNumber(config.timeoutMs)) {
+    if (!isPositiveFiniteInteger(this._config.timeoutMs)) {
       throw new Error(
-        `[bunbreaker] Breaker "${name}": timeoutMs must be > 0 (got ${config.timeoutMs})`
+        `[bunbreaker] Breaker "${name}": timeoutMs must be > 0 and an integer (got ${this._config.timeoutMs})`
       );
     }
 
-    if (!isPositiveFiniteNumber(config.windowSecs)) {
+    if (!isPositiveFiniteInteger(this._config.windowSecs)) {
       throw new Error(
-        `[bunbreaker] Breaker "${name}": windowSecs must be > 0 (got ${config.windowSecs})`
+        `[bunbreaker] Breaker "${name}": windowSecs must be > 0 and an integer (got ${this._config.windowSecs})`
       );
     }
 
-    if (!isPositiveFiniteNumber(config.resetTimeoutSecs)) {
+    if (!isPositiveFiniteInteger(this._config.resetTimeoutSecs)) {
       throw new Error(
-        `[bunbreaker] Breaker "${name}": resetTimeoutSecs must be > 0 (got ${config.resetTimeoutSecs})`
+        `[bunbreaker] Breaker "${name}": resetTimeoutSecs must be > 0 and an integer (got ${this._config.resetTimeoutSecs})`
       );
     }
 
     if (
-      config.capacity !== undefined &&
-      !isPositiveFiniteNumber(config.capacity)
+      this._config.capacity !== undefined &&
+      !isPositiveFiniteInteger(this._config.capacity)
     ) {
       throw new Error(
-        `[bunbreaker] Breaker "${name}": capacity must be > 0 (got ${config.capacity})`
+        `[bunbreaker] Breaker "${name}": capacity must be > 0 and an integer (got ${this._config.capacity})`
       );
     }
 
-    if (config.retry) {
-      validateRetryConfig(name, config.retry);
+    validateQueueConfig(name, this._config);
+
+    if (this._config.retry) {
+      validateRetryConfig(name, this._config.retry);
     }
 
     this.isPercentageMode = hasPercentage;
@@ -183,25 +202,38 @@ export class CircuitBreaker {
    * When `config.retry` is set, each attempt is individually timed out,
    * and only the final error (after all retries) counts toward the breaker.
    */
+  get config(): Readonly<BreakerConfig> {
+    return this._publicConfig;
+  }
+
   async execute<T>(fn: () => Promise<T>, payload?: unknown): Promise<T> {
+    this.assertActive();
+
     // When disabled, skip all wrapping — call fn() directly through the guard.
     // This avoids applying raceWithTimeout when the breaker is turned off.
     if (!this.isEnabled) {
       return this._executeGuarded(fn, payload);
     }
 
-    const baseFn = () => this.raceWithTimeout(fn);
+    const baseFn = (retryAttempt?: RetryAttemptContext) =>
+      this.raceWithTimeout(
+        fn,
+        this.timeoutForAttempt(this._config.timeoutMs, retryAttempt)
+      );
 
-    const execFn = this.config.retry && this.config.retry.retries > 0
+    const execFn = this._config.retry && this._config.retry.retries > 0
       ? () => {
           const retryCtx = buildRetryContext(
-            this.config.retry!,
-            (err) => this.errorClassifierFn(err).shouldRetry
+            this._config.retry!,
+            (err) =>
+              err instanceof BreakerTimeoutError
+                ? false
+                : this.errorClassifierFn(err).shouldRetry
           );
           // Track retries for diagnostics
           const originalOnRetry = retryCtx.onRetry;
           retryCtx.onRetry = (err, attempt, retriesLeft) => {
-            this._stats.retryCount++;
+            this.recordRetryAttempt();
             originalOnRetry?.(err, attempt, retriesLeft);
           };
           return executeWithRetry(baseFn, retryCtx);
@@ -227,6 +259,8 @@ export class CircuitBreaker {
     errorClassifier?: ErrorClassifier,
     timeoutMsOverride?: number
   ): Promise<T> {
+    this.assertActive();
+
     // When disabled, skip timeout wrapping — pass a never-aborting signal.
     if (!this.isEnabled) {
       return this._executeGuarded(
@@ -237,46 +271,31 @@ export class CircuitBreaker {
     }
 
     // Wrap fn with AbortController-based timeout. Each call is independent.
-    const wrappedFn = (): Promise<T> => {
+    const wrappedFn = (retryAttempt?: RetryAttemptContext): Promise<T> => {
       const controller = new AbortController();
-      let timedOut = false;
-      const timeoutMs = timeoutMsOverride ?? this.config.timeoutMs;
+      const timeoutMs = this.timeoutForAttempt(
+        timeoutMsOverride ?? this._config.timeoutMs,
+        retryAttempt
+      );
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs);
-
-      return fn(controller.signal)
-        .then((result) => {
-          clearTimeout(timer);
-          // Guard: if the timer already fired but fn() resolved anyway
-          // (e.g., the function ignored the abort signal), treat as timeout.
-          if (timedOut) {
-            throw new BreakerTimeoutError(timeoutMs);
-          }
-          return result;
-        })
-        .catch((err) => {
-          clearTimeout(timer);
-          if (timedOut) {
-            throw new BreakerTimeoutError(timeoutMs);
-          }
-          throw err;
-        });
+      return this.raceAbortableWithTimeout(
+        () => fn(controller.signal),
+        controller,
+        timeoutMs
+      );
     };
 
     // Build the retry-aware wrapper if configured
     const classifier = errorClassifier ?? this.errorClassifierFn;
-    const execFn = this.config.retry && this.config.retry.retries > 0
+    const execFn = this._config.retry && this._config.retry.retries > 0
       ? () => {
           const retryCtx = buildRetryContext(
-            this.config.retry!,
+            this._config.retry!,
             (err) => classifier(err).shouldRetry
           );
           const originalOnRetry = retryCtx.onRetry;
           retryCtx.onRetry = (err, attempt, retriesLeft) => {
-            this._stats.retryCount++;
+            this.recordRetryAttempt();
             originalOnRetry?.(err, attempt, retriesLeft);
           };
           // Each retry attempt calls wrappedFn() which creates a fresh
@@ -306,6 +325,7 @@ export class CircuitBreaker {
     payload?: unknown,
     errorClassifier?: ErrorClassifier
   ): Promise<T> {
+    this.assertActive();
     return this._executeGuarded(fn, payload, errorClassifier);
   }
 
@@ -313,6 +333,7 @@ export class CircuitBreaker {
    * Get the current circuit state.
    */
   async getState(): Promise<CircuitState> {
+    this.assertActive();
     return this.store.getState(this.name);
   }
 
@@ -321,6 +342,25 @@ export class CircuitBreaker {
    */
   getStats(): BreakerStats {
     return { ...this._stats };
+  }
+
+  /**
+   * Toggle this breaker at runtime without rebuilding the instance.
+   */
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    this._publicConfig = freezeBreakerConfig({
+      ...this._config,
+      enabled: this.enabled,
+    });
+  }
+
+  /**
+   * @internal Record a retry attempt performed by a helper that owns its
+   * retry loop, such as fetchWithBreaker().
+   */
+  recordRetryAttempt(): void {
+    this._stats.retryCount++;
   }
 
   // ─── Core Execution ───────────────────────────────────────────────────
@@ -356,10 +396,9 @@ export class CircuitBreaker {
     // ── Capacity check ─────────────────────────────────────────────────
     // Reject immediately if we're at capacity — even if the circuit is CLOSED.
     // This prevents overwhelming a slow upstream with unbounded concurrency.
-    if (this.config.capacity !== undefined && this.inflight >= this.config.capacity) {
+    if (this._config.capacity !== undefined && this.inflight >= this._config.capacity) {
       // No need to read state from store — capacity rejection is state-independent.
-      // Pass the actual state as CLOSED since this is a concurrency limit, not a circuit trip.
-      return this.handleOpen(CircuitState.CLOSED, payload, false);
+      return this.handleCapacityExceeded(payload);
     }
 
     this.inflight++;
@@ -415,13 +454,16 @@ export class CircuitBreaker {
       // Track success for percentage-based thresholding.
       // Also track in absolute mode for diagnostics accuracy.
       if (state === CircuitState.CLOSED) {
-        await this.store.incrementSuccess(this.name, this.config.windowSecs);
+        await this.store.incrementSuccess(this.name, this._config.windowSecs);
       }
 
       if (state === CircuitState.HALF_OPEN) {
         // Trial succeeded → transition to CLOSED
         this.trialInProgress = false;
-        const transitioned = await this.transitionTo(CircuitState.CLOSED);
+        const transitioned = await this.transitionTo(
+          CircuitState.CLOSED,
+          CircuitState.HALF_OPEN
+        );
         if (transitioned) {
           await this.store.resetFailures(this.name);
         }
@@ -430,7 +472,7 @@ export class CircuitBreaker {
       return result;
     } catch (err) {
       // Track timeout stats
-      if (err instanceof BreakerTimeoutError) {
+      if (isTimeoutLikeError(err)) {
         this._stats.timeoutCount++;
       }
 
@@ -463,14 +505,14 @@ export class CircuitBreaker {
       this._stats.failureCount++;
       const failures = await this.store.incrementFailure(
         this.name,
-        this.config.windowSecs
+        this._config.windowSecs
       );
 
       // If HALF_OPEN trial failed → back to OPEN (only if shouldTrip)
       if (state === CircuitState.HALF_OPEN) {
         this.trialInProgress = false;
         if (shouldTrip) {
-          await this.transitionTo(CircuitState.OPEN);
+          await this.transitionTo(CircuitState.OPEN, CircuitState.HALF_OPEN);
         }
         throw this.mapError(err, state);
       }
@@ -479,7 +521,10 @@ export class CircuitBreaker {
       if (shouldTrip) {
         const shouldOpen = await this.checkThreshold(failures);
         if (shouldOpen) {
-          const transitioned = await this.transitionTo(CircuitState.OPEN);
+          const transitioned = await this.transitionTo(
+            CircuitState.OPEN,
+            CircuitState.CLOSED
+          );
           // Fire-and-forget — event handlers (e.g., Telegram alerts)
           // should not block the error response to the caller.
           if (transitioned) {
@@ -509,20 +554,20 @@ export class CircuitBreaker {
     if (this.isPercentageMode) {
       const counts = await this.store.getWindowCounts(
         this.name,
-        this.config.windowSecs
+        this._config.windowSecs
       );
       const total = counts.failures + counts.successes;
 
-      if (total < this.config.volumeThreshold!) {
+      if (total < this._config.volumeThreshold!) {
         return false; // Not enough traffic to evaluate
       }
 
       const errorPercentage = (counts.failures / total) * 100;
-      return errorPercentage >= this.config.percentageThreshold!;
+      return errorPercentage >= this._config.percentageThreshold!;
     }
 
     // Absolute mode
-    return failures >= this.config.failureThreshold!;
+    return failures >= this._config.failureThreshold!;
   }
 
   /**
@@ -539,10 +584,14 @@ export class CircuitBreaker {
       payload !== undefined &&
       shouldQueuePayload &&
       this.queue &&
-      this.config.queueOnOpen !== false
+      this._config.queueOnOpen !== false
     ) {
       try {
-        this.queue.enqueue(this.name, payload);
+        this.queue.enqueue(this.name, payload, {
+          maxPending: this._config.queueMaxPending,
+          maxPayloadBytes: this._config.queueMaxPayloadBytes,
+          pendingTtlSecs: this._config.queuePendingTtlSecs,
+        });
       } catch (err) {
         // Fire-and-forget — queue errors are non-critical
         void this.emitter.emit({
@@ -554,14 +603,14 @@ export class CircuitBreaker {
       }
     }
 
-    if (this.config.fallback) {
+    if (this._config.fallback) {
       // Fire-and-forget — don't block the fallback response
       void this.emitter.emit({
         type: "fallback",
         name: this.name,
         ts: Date.now(),
       });
-      return this.config.fallback(
+      return this._config.fallback(
         new CircuitOpenError(this.name),
         payload
       ) as Promise<T>;
@@ -577,15 +626,49 @@ export class CircuitBreaker {
   }
 
   /**
+   * Handle requests rejected by the local capacity semaphore.
+   */
+  private async handleCapacityExceeded<T>(payload?: unknown): Promise<T> {
+    this._stats.rejectCount++;
+    const error = new CapacityExceededError(this.name, this._config.capacity!);
+
+    void this.emitter.emit({
+      type: "capacity_rejected",
+      name: this.name,
+      capacity: this._config.capacity!,
+      ts: Date.now(),
+    });
+
+    if (this._config.fallback) {
+      void this.emitter.emit({
+        type: "fallback",
+        name: this.name,
+        ts: Date.now(),
+      });
+      return this._config.fallback(error, payload) as Promise<T>;
+    }
+
+    throw this.mapError(error, CircuitState.CLOSED);
+  }
+
+  /**
    * Transition the circuit to a new state.
    */
-  private async transitionTo(newState: CircuitState): Promise<boolean> {
+  private async transitionTo(
+    newState: CircuitState,
+    expectedState?: CircuitState
+  ): Promise<boolean> {
     const ttl =
       newState === CircuitState.OPEN
-        ? this.config.resetTimeoutSecs
+        ? this._config.resetTimeoutSecs
         : undefined;
 
-    const transitioned = await this.store.setState(this.name, newState, ttl);
+    const transitioned = await this.store.setState(
+      this.name,
+      newState,
+      ttl,
+      expectedState
+    );
     if (!transitioned) return false;
 
     // Track transition timestamps for diagnostics
@@ -626,7 +709,7 @@ export class CircuitBreaker {
    * Map an error through the optional errorMapper, or return as-is.
    */
   private mapError(err: unknown, currentState: CircuitState): Error {
-    if (!this.config.errorMapper) {
+    if (!this._config.errorMapper) {
       return err instanceof Error ? err : new Error(String(err));
     }
 
@@ -637,7 +720,7 @@ export class CircuitBreaker {
     };
 
     try {
-      return this.config.errorMapper(err, context);
+      return this._config.errorMapper(err, context);
     } catch {
       // If the mapper itself throws, return the original error
       return err instanceof Error ? err : new Error(String(err));
@@ -651,9 +734,10 @@ export class CircuitBreaker {
    * If the timeout fires, the fn() promise is still running but its result
    * is silently discarded (resolve/reject on a settled promise is a no-op).
    */
-  private raceWithTimeout<T>(fn: () => Promise<T>): Promise<T> {
-    const { timeoutMs } = this.config;
-
+  private raceWithTimeout<T>(
+    fn: () => Promise<T>,
+    timeoutMs: number = this._config.timeoutMs
+  ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       let settled = false;
 
@@ -691,10 +775,78 @@ export class CircuitBreaker {
         });
     });
   }
+
+  private raceAbortableWithTimeout<T>(
+    fn: () => Promise<T>,
+    controller: AbortController,
+    timeoutMs: number
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          controller.abort();
+          reject(new BreakerTimeoutError(timeoutMs));
+        }
+      }, timeoutMs);
+
+      let operation: Promise<T>;
+      try {
+        operation = fn();
+      } catch (err) {
+        clearTimeout(timer);
+        settled = true;
+        reject(err);
+        return;
+      }
+
+      operation
+        .then((result) => {
+          clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            resolve(result);
+          }
+        })
+        .catch((err) => {
+          clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+    });
+  }
+
+  private timeoutForAttempt(
+    baseTimeoutMs: number,
+    retryAttempt?: RetryAttemptContext
+  ): number {
+    if (
+      !retryAttempt ||
+      retryAttempt.remainingTimeMs === Infinity
+    ) {
+      return baseTimeoutMs;
+    }
+
+    return Math.max(
+      1,
+      Math.min(baseTimeoutMs, Math.floor(retryAttempt.remainingTimeMs))
+    );
+  }
+
+  private get isEnabled(): boolean {
+    return this.enabled;
+  }
 }
 
 function isPositiveFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isPositiveFiniteInteger(value: unknown): value is number {
+  return isPositiveFiniteNumber(value) && Number.isInteger(value);
 }
 
 function validateRetryConfig(
@@ -718,19 +870,19 @@ function validateRetryConfig(
 
   if (
     retry.minTimeoutMs !== undefined &&
-    !isPositiveFiniteNumber(retry.minTimeoutMs)
+    !isPositiveFiniteInteger(retry.minTimeoutMs)
   ) {
     throw new Error(
-      `[bunbreaker] Breaker "${name}": retry.minTimeoutMs must be > 0 (got ${retry.minTimeoutMs})`
+      `[bunbreaker] Breaker "${name}": retry.minTimeoutMs must be > 0 and an integer (got ${retry.minTimeoutMs})`
     );
   }
 
   if (
     retry.maxTimeoutMs !== undefined &&
-    !isPositiveFiniteNumber(retry.maxTimeoutMs)
+    !isPositiveFiniteInteger(retry.maxTimeoutMs)
   ) {
     throw new Error(
-      `[bunbreaker] Breaker "${name}": retry.maxTimeoutMs must be > 0 (got ${retry.maxTimeoutMs})`
+      `[bunbreaker] Breaker "${name}": retry.maxTimeoutMs must be > 0 and an integer (got ${retry.maxTimeoutMs})`
     );
   }
 
@@ -746,10 +898,62 @@ function validateRetryConfig(
 
   if (
     retry.maxRetryTimeMs !== undefined &&
-    !isPositiveFiniteNumber(retry.maxRetryTimeMs)
+    !isPositiveFiniteInteger(retry.maxRetryTimeMs)
   ) {
     throw new Error(
-      `[bunbreaker] Breaker "${name}": retry.maxRetryTimeMs must be > 0 (got ${retry.maxRetryTimeMs})`
+      `[bunbreaker] Breaker "${name}": retry.maxRetryTimeMs must be > 0 and an integer (got ${retry.maxRetryTimeMs})`
     );
   }
+}
+
+function validateQueueConfig(name: string, config: BreakerConfig): void {
+  validateOptionalNonNegativeInteger(
+    name,
+    "queueMaxPending",
+    config.queueMaxPending
+  );
+  validateOptionalNonNegativeInteger(
+    name,
+    "queueMaxPayloadBytes",
+    config.queueMaxPayloadBytes
+  );
+  validateOptionalNonNegativeInteger(
+    name,
+    "queuePendingTtlSecs",
+    config.queuePendingTtlSecs
+  );
+}
+
+function validateOptionalNonNegativeInteger(
+  name: string,
+  field: string,
+  value: unknown
+): void {
+  if (value === undefined) return;
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new Error(
+      `[bunbreaker] Breaker "${name}": ${field} must be an integer >= 0 (got ${value})`
+    );
+  }
+}
+
+function cloneBreakerConfig(config: BreakerConfig): BreakerConfig {
+  return {
+    ...config,
+    retry: config.retry ? { ...config.retry } : undefined,
+  };
+}
+
+function freezeBreakerConfig(config: BreakerConfig): Readonly<BreakerConfig> {
+  if (config.retry) {
+    Object.freeze(config.retry);
+  }
+  return Object.freeze(config);
+}
+
+function isTimeoutLikeError(err: unknown): boolean {
+  return (
+    err instanceof BreakerTimeoutError ||
+    (err instanceof Error && err.name === "RetryBudgetExceededError")
+  );
 }

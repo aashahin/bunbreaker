@@ -6,7 +6,7 @@ import type {
   ProbeConfig,
   ReplayerConfig,
 } from "./types";
-import { CircuitState } from "./types";
+import { BunbreakerShutdownError, CircuitState } from "./types";
 import { CircuitBreaker } from "./circuit-breaker";
 import { RedisStore } from "./stores/redis.store";
 import { SQLiteStore } from "./stores/sqlite.store";
@@ -27,8 +27,18 @@ export { resendAlert } from "./alerts/resend.adapter";
 export { telegramAlert } from "./alerts/telegram.adapter";
 export { webhookAlert } from "./alerts/webhook.adapter";
 export { fetchWithBreaker } from "./fetch";
-export { executeWithRetry, buildRetryContext } from "./retry";
-export { CircuitState, CircuitOpenError, BreakerTimeoutError } from "./types";
+export {
+  executeWithRetry,
+  buildRetryContext,
+  RetryBudgetExceededError,
+} from "./retry";
+export {
+  CircuitState,
+  CircuitOpenError,
+  CapacityExceededError,
+  BreakerTimeoutError,
+  BunbreakerShutdownError,
+} from "./types";
 export type {
   BreakerConfig,
   BreakerContext,
@@ -36,6 +46,7 @@ export type {
   BreakerEventType,
   ClassifiedError,
   CreateBreakerConfig,
+  CreateBreakerSQLiteConfig,
   ErrorMapper,
   ProbeConfig,
   ReplayerConfig,
@@ -46,8 +57,14 @@ export type {
 export type { BreakerStats } from "./circuit-breaker";
 export type { DiagnosticsSnapshot, BreakerDiagnostics } from "./diagnostics";
 export type { FetchWithBreakerOptions } from "./fetch";
-export type { RetryContext } from "./retry";
-export type { BreakerStore, WindowCounts } from "./stores/store.interface";
+export type { AlertOptions } from "./alerts/fetch";
+export type { EnqueueOptions } from "./fallback/queue";
+export type { RetryAttemptContext, RetryContext } from "./retry";
+export type {
+  BreakerStore,
+  StateReadOptions,
+  WindowCounts,
+} from "./stores/store.interface";
 
 // ─── Bunbreaker Instance ────────────────────────────────────────────────────
 
@@ -117,11 +134,15 @@ export interface BunbreakerInstance {
 
 const DEFAULT_SQLITE_CONFIG: Required<SQLiteConfig> = {
   path: "./bunbreaker.db",
+  auditRetentionSecs: 2_592_000, // 30 days
   deliveredRetentionSecs: 604_800, // 7 days
   deadRetentionSecs: 2_592_000, // 30 days
   autoPurge: true,
   purgeSchedule: "0 3 * * *", // daily at 03:00 UTC
 };
+
+const DEFAULT_REDIS_RECONNECT_INTERVAL_MS = 30_000;
+const DEFAULT_REDIS_KEY_PREFIX = "bunbreaker";
 
 // ─── Factory ────────────────────────────────────────────────────────────────
 
@@ -153,45 +174,100 @@ export async function createBreaker(
   };
   const memoryCacheTtlMs = config.memoryCacheTtlMs ?? 7000;
   const probeSchedule = config.probeSchedule ?? "* * * * *";
+  const redisKeyPrefix = validateRedisKeyPrefix(
+    config.redisKeyPrefix ?? DEFAULT_REDIS_KEY_PREFIX
+  );
+  const redisReconnectIntervalMs =
+    config.redisReconnectIntervalMs ?? DEFAULT_REDIS_RECONNECT_INTERVAL_MS;
+  if (
+    !Number.isInteger(redisReconnectIntervalMs) ||
+    redisReconnectIntervalMs < 0
+  ) {
+    throw new Error(
+      `[bunbreaker] redisReconnectIntervalMs must be an integer >= 0 (got ${redisReconnectIntervalMs})`
+    );
+  }
+  validateSQLiteConfig(sqliteConfig);
 
   // ── Initialize stores ───────────────────────────────────────────────
   const memoryStore = new MemoryStore(memoryCacheTtlMs);
-  const sqliteStore = new SQLiteStore(sqliteConfig.path);
+  let sqliteStore: SQLiteStore;
+
+  try {
+    sqliteStore = new SQLiteStore(sqliteConfig.path);
+  } catch (err) {
+    if (config.sqlite?.allowInMemoryFallback !== true) {
+      throw new Error(
+        `[bunbreaker] SQLite initialization failed for "${sqliteConfig.path}". ` +
+          `Set sqlite.allowInMemoryFallback=true to continue without persisted queue/audit storage.`,
+        { cause: err }
+      );
+    }
+
+    console.warn(
+      `[bunbreaker] SQLite initialization failed for "${sqliteConfig.path}", using in-memory SQLite fallback:`,
+      err instanceof Error ? err.message : err
+    );
+    sqliteStore = new SQLiteStore(":memory:");
+  }
 
   let redisStore: RedisStore | null = null;
 
   if (config.redisUrl) {
-    try {
-      redisStore = new RedisStore(config.redisUrl);
-      await redisStore.init(memoryStore);
-    } catch (err) {
-      // Redis initialization failed — continue without Redis.
-      // Unlike a permanent disable, the StoreManager's meta-breaker will
-      // attempt Redis operations if a RedisStore instance exists. We set
-      // it to null here so StoreManager skips Redis entirely at startup.
-      // To retry Redis later, the user must call createBreaker() again.
-      console.warn(
-        "[bunbreaker] Redis initialization failed, continuing without Redis:",
-        err instanceof Error ? err.message : err
-      );
-      redisStore?.close();
-      redisStore = null;
-    }
+    redisStore = await initRedisStore(
+      config.redisUrl,
+      memoryStore,
+      redisKeyPrefix
+    );
   }
 
   const storeManager = new StoreManager(redisStore, sqliteStore, memoryStore);
+  let redisReconnectTimer: ReturnType<typeof setInterval> | null = null;
+  let redisReconnectInFlight = false;
+
+  if (config.redisUrl && !redisStore && redisReconnectIntervalMs > 0) {
+    redisReconnectTimer = setInterval(() => {
+      if (redisReconnectInFlight || isShutdown) return;
+
+      redisReconnectInFlight = true;
+      void initRedisStore(config.redisUrl!, memoryStore, redisKeyPrefix)
+        .then(async (recoveredStore) => {
+          if (!recoveredStore) return;
+          if (isShutdown) {
+            recoveredStore.close();
+            return;
+          }
+
+          await storeManager.setRedisStore(recoveredStore, breakers.keys());
+          if (redisReconnectTimer) {
+            clearInterval(redisReconnectTimer);
+            redisReconnectTimer = null;
+          }
+        })
+        .finally(() => {
+          redisReconnectInFlight = false;
+        });
+    }, redisReconnectIntervalMs);
+    (redisReconnectTimer as { unref?: () => void }).unref?.();
+  }
 
   // ── Initialize components ───────────────────────────────────────────
   const emitter = new BreakerEventEmitter();
   const probeScheduler = new HealthProbeScheduler(storeManager, emitter);
   const queue = new LocalEventQueue(sqliteStore);
   const breakers = new Map<string, CircuitBreaker>();
-
-  // ── Start health probe scheduler ────────────────────────────────────
-  probeScheduler.start(probeSchedule);
+  const breakerConfigRefs = new Map<string, BreakerConfig>();
+  const breakerConfigSignatures = new Map<string, string>();
+  const breakerConfigWarningNames = new Set<string>();
 
   // ── Track shutdown state ────────────────────────────────────────────
   let isShutdown = false;
+
+  const assertNotShutdown = (): void => {
+    if (isShutdown) {
+      throw new BunbreakerShutdownError();
+    }
+  };
 
   // ── Start purge job ─────────────────────────────────────────────────
   let purgeJob: Bun.CronJob | null = null;
@@ -203,15 +279,24 @@ export async function createBreaker(
           if (isShutdown) return; // Guard against running after shutdown
 
           const now = Math.floor(Date.now() / 1000);
-          const deliveredCutoff = now - sqliteConfig.deliveredRetentionSecs;
-          const deadCutoff = now - sqliteConfig.deadRetentionSecs;
+          const auditCutoff = now - sqliteConfig.auditRetentionSecs;
+          const deliveredCutoff =
+            sqliteConfig.deliveredRetentionSecs > 0
+              ? now - sqliteConfig.deliveredRetentionSecs
+              : null;
+          const deadCutoff =
+            sqliteConfig.deadRetentionSecs > 0
+              ? now - sqliteConfig.deadRetentionSecs
+              : null;
 
           // Count dead events per service before deletion so we can warn operators
-          const deadRows = sqliteStore.db
-            .query<{ service: string; count: number }, [number]>(
-              `SELECT service, COUNT(*) as count FROM event_queue WHERE status = 'dead' AND created_at < ?1 GROUP BY service`
-            )
-            .all(deadCutoff);
+          const deadRows = deadCutoff === null
+            ? []
+            : sqliteStore.db
+                .query<{ service: string; count: number }, [number]>(
+                  `SELECT service, COUNT(*) as count FROM event_queue WHERE status = 'dead' AND created_at < ?1 GROUP BY service`
+                )
+                .all(deadCutoff);
 
           for (const { service, count } of deadRows) {
             if (count > 0) {
@@ -224,14 +309,25 @@ export async function createBreaker(
             }
           }
 
-          sqliteStore.db.run(
-            `DELETE FROM event_queue WHERE status = 'delivered' AND created_at < ?1`,
-            [deliveredCutoff]
-          );
-          sqliteStore.db.run(
-            `DELETE FROM event_queue WHERE status = 'dead' AND created_at < ?1`,
-            [deadCutoff]
-          );
+          if (deliveredCutoff !== null) {
+            sqliteStore.db.run(
+              `DELETE FROM event_queue WHERE status = 'delivered' AND created_at < ?1`,
+              [deliveredCutoff]
+            );
+          }
+          if (deadCutoff !== null) {
+            sqliteStore.db.run(
+              `DELETE FROM event_queue WHERE status = 'dead' AND created_at < ?1`,
+              [deadCutoff]
+            );
+            sqliteStore.db.run(
+              `DELETE FROM event_queue WHERE status = 'pending' AND created_at < ?1`,
+              [deadCutoff]
+            );
+          }
+          if (sqliteConfig.auditRetentionSecs > 0) {
+            sqliteStore.purgeAuditEvents(auditCutoff);
+          }
 
           // Compact WAL and reclaim freed pages
           sqliteStore.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -251,16 +347,36 @@ export async function createBreaker(
         err instanceof Error ? err.message : err
       );
     }
+    (purgeJob as { unref?: () => void } | null)?.unref?.();
   }
+
+  const shutdown = async (): Promise<void> => {
+    if (isShutdown) return;
+    isShutdown = true;
+    if (redisReconnectTimer) {
+      clearInterval(redisReconnectTimer);
+      redisReconnectTimer = null;
+    }
+    probeScheduler.stop();
+    purgeJob?.stop();
+    queue.close();
+    storeManager.close();
+  };
 
   // ── Build instance ──────────────────────────────────────────────────
   return {
     for(name: string, breakerConfig: BreakerConfig): CircuitBreaker {
+      assertNotShutdown();
       const existing = breakers.get(name);
       if (existing) {
-        // Warn if called with a different config reference for the same name.
+        // Warn once if called with a materially different config.
         // The first config wins — subsequent calls return the existing breaker.
-        if (breakerConfig !== existing.config) {
+        if (
+          breakerConfig !== breakerConfigRefs.get(name) &&
+          !breakerConfigWarningNames.has(name) &&
+          stableConfigSignature(breakerConfig) !== breakerConfigSignatures.get(name)
+        ) {
+          breakerConfigWarningNames.add(name);
           console.warn(
             `[bunbreaker] Breaker "${name}" already exists — ignoring new config. ` +
             `Use a different name or reuse the existing reference.`
@@ -274,9 +390,12 @@ export async function createBreaker(
         breakerConfig,
         storeManager,
         emitter,
-        queue
+        queue,
+        assertNotShutdown
       );
       breakers.set(name, breaker);
+      breakerConfigRefs.set(name, breakerConfig);
+      breakerConfigSignatures.set(name, stableConfigSignature(breakerConfig));
       probeScheduler.registerBreaker(name, breaker);
       return breaker;
     },
@@ -284,20 +403,25 @@ export async function createBreaker(
     events: emitter,
 
     probe(name: string, probeConfig: ProbeConfig): void {
+      assertNotShutdown();
       probeScheduler.registerProbe(name, probeConfig);
+      probeScheduler.start(probeSchedule);
     },
 
     health(): StoreHealth {
+      assertNotShutdown();
       return storeManager.getStoreHealth();
     },
 
     queue,
 
     replayer(replayerConfig?: Partial<ReplayerConfig>): EventReplayer {
+      assertNotShutdown();
       return new EventReplayer(storeManager, queue, replayerConfig);
     },
 
     async diagnostics(): Promise<DiagnosticsSnapshot> {
+      assertNotShutdown();
       const breakerEntries: BreakerDiagnostics[] = [];
       let openCount = 0;
       let halfOpenCount = 0;
@@ -349,21 +473,98 @@ export async function createBreaker(
     },
 
     async maintenance(): Promise<void> {
+      assertNotShutdown();
       sqliteStore.db.exec("VACUUM;");
     },
 
     async shutdown(): Promise<void> {
-      isShutdown = true;
-      probeScheduler.stop();
-      purgeJob?.stop();
-      storeManager.close();
+      await shutdown();
     },
 
     async [Symbol.asyncDispose](): Promise<void> {
-      isShutdown = true;
-      probeScheduler.stop();
-      purgeJob?.stop();
-      storeManager.close();
+      await shutdown();
     },
   };
+}
+
+async function initRedisStore(
+  redisUrl: string,
+  memoryStore: MemoryStore,
+  redisKeyPrefix: string
+): Promise<RedisStore | null> {
+  let redisStore: RedisStore | null = null;
+
+  try {
+    redisStore = new RedisStore(redisUrl, redisKeyPrefix);
+    await redisStore.init(memoryStore);
+    return redisStore;
+  } catch (err) {
+    console.warn(
+      "[bunbreaker] Redis initialization failed, continuing without Redis:",
+      err instanceof Error ? err.message : err
+    );
+    redisStore?.close();
+    return null;
+  }
+}
+
+function validateSQLiteConfig(config: Required<SQLiteConfig>): void {
+  validateNonNegativeInteger(
+    "sqlite.auditRetentionSecs",
+    config.auditRetentionSecs
+  );
+  validateNonNegativeInteger(
+    "sqlite.deliveredRetentionSecs",
+    config.deliveredRetentionSecs
+  );
+  validateNonNegativeInteger(
+    "sqlite.deadRetentionSecs",
+    config.deadRetentionSecs
+  );
+}
+
+function validateNonNegativeInteger(field: string, value: unknown): void {
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new Error(
+      `[bunbreaker] ${field} must be an integer >= 0 (got ${value})`
+    );
+  }
+}
+
+function validateRedisKeyPrefix(prefix: string): string {
+  if (typeof prefix !== "string" || prefix.trim() === "") {
+    throw new Error("[bunbreaker] redisKeyPrefix must be a non-empty string");
+  }
+
+  const normalized = prefix.trim().replace(/:+$/g, "");
+  if (normalized === "") {
+    throw new Error("[bunbreaker] redisKeyPrefix must be a non-empty string");
+  }
+
+  return normalized;
+}
+
+function stableConfigSignature(config: BreakerConfig): string {
+  return JSON.stringify(sortForSignature(config));
+}
+
+function sortForSignature(value: unknown): unknown {
+  if (typeof value === "function") {
+    return `[Function:${value.name || "anonymous"}:${value.toString()}]`;
+  }
+
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map(sortForSignature);
+  }
+
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    sorted[key] = sortForSignature((value as Record<string, unknown>)[key]);
+  }
+
+  return sorted;
 }

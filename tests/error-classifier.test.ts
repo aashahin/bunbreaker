@@ -99,6 +99,14 @@ describe("Error Classifier", () => {
       expect(result.shouldCount).toBe(true);
       expect(result.shouldRetry).toBe(true);
     });
+
+    test("should count RetryBudgetExceededError without retrying", () => {
+      const err = new Error("Retry budget exhausted");
+      err.name = "RetryBudgetExceededError";
+      const result = classifyError(err);
+      expect(result.shouldCount).toBe(true);
+      expect(result.shouldRetry).toBe(false);
+    });
   });
 
   describe("Unknown errors", () => {

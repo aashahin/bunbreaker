@@ -19,9 +19,9 @@ describe("LocalEventQueue", () => {
 
       const events = queue.fetchPending("payment-api", 10);
       expect(events).toHaveLength(3);
-      expect(JSON.parse(events[0].payload)).toEqual({ orderId: "1" });
-      expect(JSON.parse(events[1].payload)).toEqual({ orderId: "2" });
-      expect(JSON.parse(events[2].payload)).toEqual({ orderId: "3" });
+      expect(JSON.parse(events[0]!.payload)).toEqual({ orderId: "1" });
+      expect(JSON.parse(events[1]!.payload)).toEqual({ orderId: "2" });
+      expect(JSON.parse(events[2]!.payload)).toEqual({ orderId: "3" });
     });
 
     test("should isolate events by service", () => {
@@ -47,6 +47,42 @@ describe("LocalEventQueue", () => {
       const events = queue.fetchPending("test", 3);
       expect(events).toHaveLength(3);
     });
+
+    test("should reject enqueue when pending limit is reached", () => {
+      const { queue } = createTestQueue();
+
+      queue.enqueue("test", { id: 1 }, { maxPending: 1 });
+
+      expect(() =>
+        queue.enqueue("test", { id: 2 }, { maxPending: 1 })
+      ).toThrow("pending limit reached");
+      expect(queue.pendingCount("test")).toBe(1);
+    });
+
+    test("should reject enqueue when payload is too large", () => {
+      const { queue } = createTestQueue();
+
+      expect(() =>
+        queue.enqueue("test", { value: "abcdef" }, { maxPayloadBytes: 8 })
+      ).toThrow("payload too large");
+      expect(queue.pendingCount("test")).toBe(0);
+    });
+
+    test("should purge expired pending events before enqueue", () => {
+      const { queue, sqliteStore } = createTestQueue();
+
+      queue.enqueue("test", { id: 1 });
+      sqliteStore.db.run(
+        `UPDATE event_queue SET created_at = unixepoch() - 100 WHERE service = ?1`,
+        ["test"]
+      );
+
+      queue.enqueue("test", { id: 2 }, { pendingTtlSecs: 10 });
+
+      const events = queue.fetchPending("test", 10);
+      expect(events).toHaveLength(1);
+      expect(JSON.parse(events[0]!.payload)).toEqual({ id: 2 });
+    });
   });
 
   describe("markDelivered", () => {
@@ -56,7 +92,7 @@ describe("LocalEventQueue", () => {
       queue.enqueue("test", { id: 1 });
       const [event] = queue.fetchPending("test", 1);
 
-      queue.markDelivered(event.id);
+      queue.markDelivered(event!.id);
 
       // Should no longer appear in pending
       const pending = queue.fetchPending("test", 10);
@@ -71,7 +107,7 @@ describe("LocalEventQueue", () => {
       queue.enqueue("test", { id: 1 });
       const [event] = queue.fetchPending("test", 1);
 
-      queue.markFailed(event.id, 1);
+      queue.markFailed(event!.id, 1);
 
       // Event should not be immediately fetchable (next_retry is in the future)
       const pending = queue.fetchPending("test", 10);
@@ -84,7 +120,7 @@ describe("LocalEventQueue", () => {
       queue.enqueue("test", { id: 1 });
       const [event] = queue.fetchPending("test", 1);
 
-      queue.markFailed(event.id, 5);
+      queue.markFailed(event!.id, 5);
 
       // Should be dead, not pending
       const pending = queue.fetchPending("test", 10);
@@ -109,7 +145,7 @@ describe("LocalEventQueue", () => {
       queue.enqueue("test", { id: 1 });
       const [event] = queue.fetchPending("test", 1);
 
-      queue.markFailed(event.id, 5); // Dead after 5
+      queue.markFailed(event!.id, 5); // Dead after 5
 
       expect(queue.deadCount("test")).toBe(1);
     });

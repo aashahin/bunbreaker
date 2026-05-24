@@ -40,6 +40,11 @@ export function classifyError(err: unknown): ClassifiedError {
       return { shouldCount: true, shouldRetry: true };
     }
 
+    // RetryBudgetExceededError — total retry budget is exhausted.
+    if (name === "RetryBudgetExceededError") {
+      return { shouldCount: true, shouldRetry: false };
+    }
+
     // TypeError from fetch (network failures)
     if (err instanceof TypeError && isFetchError(message)) {
       return { shouldCount: true, shouldRetry: true };

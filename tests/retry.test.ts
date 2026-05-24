@@ -1,5 +1,9 @@
 import { describe, test, expect } from "bun:test";
-import { executeWithRetry, buildRetryContext } from "../src/retry";
+import {
+  executeWithRetry,
+  buildRetryContext,
+  RetryBudgetExceededError,
+} from "../src/retry";
 
 describe("Retry Engine", () => {
   describe("executeWithRetry", () => {
@@ -146,6 +150,32 @@ describe("Retry Engine", () => {
       expect(attempts).toBeLessThan(10);
       // Should complete within a reasonable time
       expect(elapsed).toBeLessThan(500);
+    });
+
+    test("should stop waiting for a slow attempt when maxRetryTimeMs is exhausted", async () => {
+      const ctx = buildRetryContext(
+        {
+          retries: 3,
+          minTimeoutMs: 1,
+          maxTimeoutMs: 1,
+          maxRetryTimeMs: 25,
+        },
+        () => true
+      );
+
+      const start = Date.now();
+
+      await expect(
+        executeWithRetry(
+          async () =>
+            new Promise<string>(() => {
+              // Never settles; the retry budget should still release caller.
+            }),
+          ctx
+        )
+      ).rejects.toBeInstanceOf(RetryBudgetExceededError);
+
+      expect(Date.now() - start).toBeLessThan(250);
     });
 
     test("should use exponential backoff", async () => {

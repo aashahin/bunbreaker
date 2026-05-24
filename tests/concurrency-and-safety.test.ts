@@ -93,6 +93,21 @@ describe("executeWithAbort concurrency safety", () => {
       expect(err).toBeInstanceOf(BreakerTimeoutError);
     }
   });
+
+  test("should throw at timeout even if fn ignores abort and never settles", async () => {
+    const { breaker } = createTestSetup({ timeoutMs: 25 });
+    const start = Date.now();
+
+    await expect(
+      breaker.executeWithAbort(async (_signal) =>
+        new Promise<string>(() => {
+          // Never settles; timeout must still release the caller.
+        })
+      )
+    ).rejects.toBeInstanceOf(BreakerTimeoutError);
+
+    expect(Date.now() - start).toBeLessThan(250);
+  });
 });
 
 describe("HALF_OPEN trial slot safety", () => {
@@ -312,5 +327,34 @@ describe("Store consistency", () => {
 
     const counts = await storeManager.getWindowCounts("abs-svc", 60);
     expect(counts.successes).toBe(3);
+  });
+});
+
+describe("State transition CAS", () => {
+  test("concurrent first failures should emit opened only once", async () => {
+    const { breaker, emitter } = createTestSetup({
+      failureThreshold: 1,
+      timeoutMs: 1000,
+    });
+    let openedCount = 0;
+
+    emitter.on("opened", () => {
+      openedCount++;
+    });
+
+    const fail = async () => {
+      const err = new Error("upstream failed");
+      (err as { status?: number }).status = 500;
+      throw err;
+    };
+
+    await Promise.allSettled(
+      Array.from({ length: 5 }, () => breaker.execute(fail))
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(await breaker.getState()).toBe(CircuitState.OPEN);
+    expect(openedCount).toBe(1);
   });
 });

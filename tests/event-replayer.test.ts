@@ -145,6 +145,37 @@ describe("EventReplayer", () => {
 
       expect(rows.map((row) => row.status)).toEqual(["delivered", "pending"]);
     });
+
+    test("should timeout a stuck handler and keep replay moving", async () => {
+      const { storeManager, queue } = createTestSetup();
+      const originalWarn = console.warn;
+      console.warn = () => {};
+
+      try {
+        const replayer = new EventReplayer(storeManager, queue, {
+          batchSize: 50,
+          batchDelayMs: 0,
+          maxJitterMs: 0,
+          lockTtlSecs: 30,
+          handlerTimeoutMs: 20,
+        });
+
+        queue.enqueue("test-service", { orderId: "stuck" });
+
+        const start = Date.now();
+        await replayer.replay("test-service", async () => {
+          await new Promise(() => {
+            // Simulate a handler whose network call never settles.
+          });
+        });
+
+        expect(Date.now() - start).toBeLessThan(500);
+        expect(queue.pendingCount("test-service")).toBe(1);
+        expect(queue.fetchPending("test-service", 10)).toHaveLength(0);
+      } finally {
+        console.warn = originalWarn;
+      }
+    });
   });
 
   describe("SQLite locking", () => {
@@ -203,6 +234,10 @@ describe("EventReplayer", () => {
       expect(() => new EventReplayer(storeManager, queue, {
         lockTtlSecs: 0,
       })).toThrow("lockTtlSecs must be an integer > 0");
+
+      expect(() => new EventReplayer(storeManager, queue, {
+        handlerTimeoutMs: -1,
+      })).toThrow("handlerTimeoutMs must be an integer >= 0");
     });
   });
 });

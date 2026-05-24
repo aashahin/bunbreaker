@@ -1,4 +1,5 @@
 import type { BreakerEvent } from "../types";
+import { fetchAlert, type AlertOptions } from "./fetch";
 
 /**
  * Telegram bot alert adapter.
@@ -11,24 +12,27 @@ import type { BreakerEvent } from "../types";
  */
 export function telegramAlert(
   botToken: string,
-  chatId: string
+  chatId: string,
+  options?: AlertOptions
 ): (event: BreakerEvent) => Promise<void> {
   return async (event: BreakerEvent) => {
     // Only alert on circuit open events
     if (event.type !== "opened") return;
 
+    const circuitName = escapeMarkdownV2(event.name);
+    const time = escapeMarkdownV2(new Date(event.ts).toISOString());
     const text = [
       "🔴 *Circuit Breaker OPENED*",
       "",
-      `*Circuit:* \`${event.name}\``,
+      `*Circuit:* ${circuitName}`,
       `*Failures:* ${event.failures}`,
-      `*Time:* ${new Date(event.ts).toISOString()}`,
+      `*Time:* ${time}`,
       "",
       "_Sent by bunbreaker_",
     ].join("\n");
 
     try {
-      const response = await fetch(
+      const response = await fetchAlert(
         `https://api.telegram.org/bot${botToken}/sendMessage`,
         {
           method: "POST",
@@ -36,9 +40,10 @@ export function telegramAlert(
           body: JSON.stringify({
             chat_id: chatId,
             text,
-            parse_mode: "Markdown",
+            parse_mode: "MarkdownV2",
           }),
-        }
+        },
+        options
       );
 
       if (!response.ok) {
@@ -54,4 +59,8 @@ export function telegramAlert(
       );
     }
   };
+}
+
+function escapeMarkdownV2(value: string): string {
+  return value.replace(/([\\_*\[\]()~`>#+\-=|{}.!])/g, "\\$1");
 }

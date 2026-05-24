@@ -1,4 +1,4 @@
-import { describe, test, expect } from "bun:test";
+import { afterEach, describe, test, expect } from "bun:test";
 import { CircuitBreaker } from "../src/circuit-breaker";
 import { MemoryStore } from "../src/stores/memory.store";
 import { SQLiteStore } from "../src/stores/sqlite.store";
@@ -6,6 +6,12 @@ import { StoreManager } from "../src/stores/store-manager";
 import { BreakerEventEmitter } from "../src/events/emitter";
 import { CircuitState } from "../src/types";
 import type { BreakerConfig } from "../src/types";
+
+const originalNow = Date.now;
+
+afterEach(() => {
+  Date.now = originalNow;
+});
 
 function createTestSetup(configOverrides?: Partial<BreakerConfig>) {
   const memoryStore = new MemoryStore(7000);
@@ -177,6 +183,40 @@ describe("Percentage-based thresholding", () => {
     } catch {
       // Expected
     }
+
+    expect(await breaker.getState()).toBe(CircuitState.CLOSED);
+  });
+
+  test("should use one shared fallback request window for successes and failures", async () => {
+    const start = 1_000_000_000;
+    Date.now = () => start;
+    const { breaker } = createTestSetup({
+      percentageThreshold: 75,
+      volumeThreshold: 2,
+      windowSecs: 60,
+    });
+
+    await breaker.execute(async () => "ok");
+    await breaker.execute(async () => "ok");
+
+    Date.now = () => start + 59_000;
+    await expect(
+      breaker.execute(async () => {
+        const err = new Error("fail");
+        (err as any).status = 500;
+        throw err;
+      })
+    ).rejects.toThrow("fail");
+    expect(await breaker.getState()).toBe(CircuitState.CLOSED);
+
+    Date.now = () => start + 61_000;
+    await expect(
+      breaker.execute(async () => {
+        const err = new Error("fail");
+        (err as any).status = 500;
+        throw err;
+      })
+    ).rejects.toThrow("fail");
 
     expect(await breaker.getState()).toBe(CircuitState.CLOSED);
   });

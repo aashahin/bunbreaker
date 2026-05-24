@@ -7,17 +7,17 @@
 ## Features
 
 - **Circuit Breaker** — CLOSED → OPEN → HALF_OPEN state machine with configurable thresholds
-- **Capacity Limiter** — Per-breaker concurrent execution semaphore to prevent overwhelming upstream
+- **Capacity Limiter** — Per-breaker concurrent execution semaphore with dedicated `CapacityExceededError`
 - **Built-in Retry** — Exponential backoff with jitter, per-error retryability, total time budgets
 - **Abort-Aware Fetch** — `fetchWithBreaker()` cancels TCP connections on timeout via `AbortController`
 - **Dual Threshold Modes** — Absolute failure count or percentage-based (like Opossum's `errorThresholdPercentage`)
 - **Error Classification** — Built-in classifier for HTTP status, network errors, timeouts. Fully overridable
 - **Error Mapping** — Transform `CircuitOpenError` → your domain errors before they leave the breaker
 - **Three-Tier Storage** — Redis (primary) → SQLite (fallback + audit) → Memory (last resort)
-- **Auto-Failover** — Redis meta-breaker detects failures and switches to SQLite transparently
+- **Auto-Failover** — Redis meta-breaker detects failures, switches to SQLite, and startup failures retry in the background
 - **Sliding Window** — True sliding window via Redis sorted sets + atomic Lua scripts
 - **Health Probes** — `Bun.cron` in-process scheduler probes OPEN circuits automatically
-- **Fallback Queue** — SQLite-backed outbox replays events when services recover
+- **Fallback Queue** — SQLite-backed bounded outbox replays events when services recover
 - **Diagnostics** — Per-breaker stats + aggregate snapshot for health endpoints
 - **Alert Adapters** — Resend, Telegram, Webhook (pure functions, zero coupling)
 - **Framework Adapters** — ElysiaJS and Hono (optional, thin wrappers)
@@ -72,7 +72,9 @@ await cb.shutdown();
 
 ## Retry
 
-Built-in retry with exponential backoff, jitter, and total time budgets. Each retry attempt gets its own timeout — retries don't eat into a shared budget.
+Built-in retry with exponential backoff, jitter, and a hard total time budget. Each retry attempt gets its own timeout, capped by any remaining `maxRetryTimeMs` budget.
+
+`execute()` uses a promise race for timeouts, so it cannot cancel the underlying work. The caller is released at `timeoutMs`, but the original promise may still run in the background. For production mutations, prefer `executeWithAbort()` or `fetchWithBreaker()`. To avoid duplicate side effects, `execute()` does not retry `BreakerTimeoutError` by default; provide `retry.shouldRetry` if you explicitly want that behavior for idempotent work.
 
 ```ts
 const breaker = cb.for("flaky-api", {
@@ -85,7 +87,7 @@ const breaker = cb.for("flaky-api", {
     factor: 2,             // exponential backoff factor (default: 2)
     minTimeoutMs: 250,     // minimum delay between retries
     maxTimeoutMs: 5000,    // maximum delay between retries
-    maxRetryTimeMs: 10000, // total wall-clock budget for all retries
+    maxRetryTimeMs: 10000, // hard total wall-clock budget for all retries
     shouldRetry: (err) => {
       // Override per-error retryability (default: uses error classifier)
       return !(err instanceof PaymentError);
@@ -102,7 +104,7 @@ const result = await breaker.execute(() => callFlakyService());
 
 ## Abort-Aware Fetch
 
-`fetchWithBreaker()` creates a per-attempt `AbortController` that actually cancels the TCP connection on timeout — unlike `execute(() => fetch(...))` which just races the promise.
+`fetchWithBreaker()` creates a per-attempt `AbortController` that actually cancels the TCP connection on timeout — unlike `execute(() => fetch(...))` which just races the promise. Caller-provided abort signals are treated as caller cancellation, so they do not count as upstream failures or trigger retries.
 
 ```ts
 import { fetchWithBreaker } from "bunbreaker";
@@ -156,7 +158,7 @@ const breaker = cb.for("high-traffic-api", {
 
 ## Capacity Limiter
 
-Limit the number of concurrent in-flight executions per breaker. When the limit is reached, new requests are rejected immediately (via fallback or `CircuitOpenError`) — even if the circuit is CLOSED.
+Limit the number of concurrent in-flight executions per breaker. When the limit is reached, new requests are rejected immediately (via fallback or `CapacityExceededError`) — even if the circuit is CLOSED.
 
 This prevents overwhelming a slow or degraded upstream service with unbounded concurrency.
 
@@ -173,6 +175,8 @@ const breaker = cb.for("payment-api", {
 const result = await breaker.execute(() => paymentService.charge(body));
 ```
 
+Capacity rejections emit `capacity_rejected` and do not enqueue payloads, because the upstream circuit is not OPEN. Timed-out calls release capacity at the breaker timeout, even if non-abortable work continues in the background.
+
 ## Enabled Kill-Switch
 
 Disable a circuit breaker at runtime without removing it. When `enabled` is `false`, all calls pass straight through to the wrapped function with no circuit breaker logic — no state checks, no failure counting, no timeout racing. Stats are still tracked for observability.
@@ -185,6 +189,9 @@ const breaker = cb.for("payment-api", {
   timeoutMs: 8000,
   enabled: process.env.PAYMENT_BREAKER_ENABLED !== "false", // runtime kill-switch
 });
+
+breaker.setEnabled(false); // runtime toggle for an existing breaker
+breaker.setEnabled(true);
 ```
 
 ## Error Classification
@@ -292,7 +299,57 @@ Per-breaker stats are also available directly:
 const stats = breaker.getStats();
 ```
 
+## Production Behavior
+
+### Redis startup recovery
+
+If Redis initialization fails during `createBreaker()`, bunbreaker starts with SQLite/Memory and retries Redis initialization every `redisReconnectIntervalMs` milliseconds. Once Redis connects, it becomes the active distributed store again. Set `redisReconnectIntervalMs: 0` to disable this startup retry loop.
+
+Use `redisKeyPrefix` when multiple applications, environments, or tenants share one Redis deployment:
+
+```ts
+const cb = await createBreaker({
+  redisUrl: process.env.REDIS_URL,
+  redisKeyPrefix: "prod:checkout",
+});
+```
+
+### SQLite fallback
+
+If the configured SQLite path cannot be opened, bunbreaker throws during `createBreaker()` by default so production deployments do not silently lose queue and audit durability. For tests or emergency degraded mode, opt in explicitly:
+
+```ts
+const cb = await createBreaker({
+  sqlite: {
+    path: "/var/lib/app/bunbreaker.db",
+    allowInMemoryFallback: true,
+  },
+});
+```
+
+### Health probe gating
+
+Registering a probe gates recovery by default. An OPEN circuit with a registered probe stays OPEN after `resetTimeoutSecs` until the probe succeeds, then moves to HALF_OPEN for the next real trial request.
+
+```ts
+cb.probe("payment-api", {
+  url: "https://payments.example.com/health",
+  timeoutMs: 1000,
+  gateHalfOpen: true, // default
+});
+```
+
+Set `gateHalfOpen: false` if you want probes for observability only and prefer timer-based OPEN -> HALF_OPEN recovery.
+
+### Queue bounds
+
+Fallback queue writes are bounded by pending count, serialized payload size, and pending TTL. Queue write failures emit `queue_error` but do not block the fallback response.
+
+Replay handlers have a per-event timeout (`handlerTimeoutMs`, default 30s) so one stuck handler cannot hold the replay lock forever. Set it to `0` only when your handler already has its own hard timeout.
+
 ## Framework Adapters
+
+Framework adapters inject the breaker helper only by default. Health and diagnostics routes are opt-in because diagnostics can expose breaker names and configuration. Enable them only behind internal/admin routing.
 
 ### ElysiaJS
 
@@ -304,7 +361,12 @@ import { elysiaBreaker } from "bunbreaker/elysia";
 const cb = await createBreaker({ redisUrl: process.env.REDIS_URL });
 
 const app = new Elysia()
-  .use(elysiaBreaker(cb))
+  .use(elysiaBreaker(cb, {
+    healthRoutes: {
+      healthPath: "/internal/health/circuits",
+      diagnosticsPath: "/internal/health/circuits/diagnostics",
+    },
+  }))
   .post("/checkout", async ({ breaker, body }) => {
     return await breaker
       .for("payment-api", {
@@ -327,7 +389,12 @@ import { honoBreaker } from "bunbreaker/hono";
 const cb = await createBreaker({ redisUrl: process.env.REDIS_URL });
 const app = new Hono();
 
-app.use("*", honoBreaker(cb));
+app.use("*", honoBreaker(cb, {
+  healthRoutes: {
+    healthPath: "/internal/health/circuits",
+    diagnosticsPath: "/internal/health/circuits/diagnostics",
+  },
+}));
 
 app.get("/resource", async (c) => {
   const result = await c.var.breaker
@@ -394,9 +461,13 @@ Bun.serve({
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `redisUrl` | `string?` | — | Redis connection URL. Omit for SQLite/Memory only |
+| `redisKeyPrefix` | `string` | `bunbreaker` | Redis key/channel namespace for shared Redis deployments |
+| `redisReconnectIntervalMs` | `number` | `30000` | Retry Redis startup initialization after failure. Set `0` to disable |
 | `sqlite.path` | `string` | `./bunbreaker.db` | SQLite database file path |
-| `sqlite.deliveredRetentionSecs` | `number` | `604800` (7d) | Retain delivered events |
-| `sqlite.deadRetentionSecs` | `number` | `2592000` (30d) | Retain dead events |
+| `sqlite.allowInMemoryFallback` | `boolean` | `false` | Continue with non-durable in-memory SQLite if the configured path fails |
+| `sqlite.auditRetentionSecs` | `number` | `2592000` (30d) | Retain audit transition events. Set `0` to retain forever |
+| `sqlite.deliveredRetentionSecs` | `number` | `604800` (7d) | Retain delivered events. Set `0` to retain forever |
+| `sqlite.deadRetentionSecs` | `number` | `2592000` (30d) | Retain dead and stale pending events. Set `0` to retain forever |
 | `sqlite.autoPurge` | `boolean` | `true` | Auto-purge old events |
 | `sqlite.purgeSchedule` | `string` | `0 3 * * *` | Purge cron (UTC) |
 | `probeSchedule` | `string` | `* * * * *` | Health probe cron (UTC) |
@@ -419,6 +490,9 @@ Bun.serve({
 | `errorClassifier` | `function?` | — | Override default classification |
 | `fallback` | `function?` | — | Called when OPEN instead of throwing |
 | `queueOnOpen` | `boolean?` | `true` | Enqueue payloads when OPEN |
+| `queueMaxPending` | `number` | `10000` | Max pending queued payloads per breaker. Set `0` to disable |
+| `queueMaxPayloadBytes` | `number` | `262144` | Max serialized queued payload size. Set `0` to disable |
+| `queuePendingTtlSecs` | `number` | `604800` | Purge stale pending rows before enqueue. Set `0` to disable |
 
 ### `RetryConfig`
 
@@ -428,9 +502,28 @@ Bun.serve({
 | `factor` | `number` | `2` | Exponential backoff factor |
 | `minTimeoutMs` | `number` | `250` | Minimum delay between retries |
 | `maxTimeoutMs` | `number` | `5000` | Maximum delay between retries |
-| `maxRetryTimeMs` | `number` | `Infinity` | Total wall-clock budget |
+| `maxRetryTimeMs` | `number` | `Infinity` | Hard total wall-clock budget |
 | `shouldRetry` | `function?` | — | Override per-error retryability |
 | `onRetry` | `function?` | — | Called on each retry attempt |
+
+### `ProbeConfig`
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `url` | `string` | — | GET endpoint to probe |
+| `expectedStatus` | `number` | `200` | Status required for a successful probe |
+| `timeoutMs` | `number` | `3000` | Probe request timeout |
+| `gateHalfOpen` | `boolean` | `true` | Require probe success before OPEN -> HALF_OPEN |
+
+### `ReplayerConfig`
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `batchSize` | `number` | `50` | Events to process per batch |
+| `batchDelayMs` | `number` | `1000` | Delay between batches |
+| `maxJitterMs` | `number` | `5000` | Random startup delay before replay |
+| `lockTtlSecs` | `number` | `30` | Distributed replay lock TTL |
+| `handlerTimeoutMs` | `number` | `30000` | Per-event handler timeout. Set `0` to disable |
 
 ## Architecture
 
@@ -466,6 +559,7 @@ Bun.serve({
 | `executeSelfTimed(fn, payload?)` | Execute without timeout (caller manages timeout) |
 | `getState()` | Get current circuit state |
 | `getStats()` | Get diagnostics stats snapshot |
+| `setEnabled(enabled)` | Toggle breaker logic at runtime |
 
 ### `BunbreakerInstance`
 
@@ -489,6 +583,17 @@ Bun.serve({
 | `executeWithRetry(fn, ctx)` | Pure retry engine (no breaker dependency) |
 | `classifyError(err)` | Default error classifier |
 
+### Alert Adapters
+
+Alert adapters default to a 5000ms network timeout and swallow/log delivery failures so alerts never crash protected application code.
+
+```ts
+cb.events
+  .on("opened", telegramAlert(token, chatId, { timeoutMs: 3000 }))
+  .on("opened", webhookAlert(url, { Authorization: "Bearer ..." }, { timeoutMs: 3000 }))
+  .on("opened", resendAlert(apiKey, ["ops@example.com"], "alerts@example.com", { timeoutMs: 3000 }));
+```
+
 ## Events
 
 ```ts
@@ -497,6 +602,7 @@ cb.events
   .on("closed", (e) => { /* e.name, e.ts */ })
   .on("half_open", (e) => { /* e.name, e.ts */ })
   .on("rejected", (e) => { /* e.name, e.ts */ })
+  .on("capacity_rejected", (e) => { /* e.name, e.capacity, e.ts */ })
   .on("fallback", (e) => { /* e.name, e.ts */ })
   .on("ignored_error", (e) => { /* e.name, e.reason, e.ts */ })
   .on("queue_error", (e) => { /* e.name, e.reason, e.ts */ })

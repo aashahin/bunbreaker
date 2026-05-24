@@ -134,4 +134,49 @@ describe("SQLiteStore", () => {
       expect(row?.reset_at).toBeNull();
     });
   });
+
+  describe("compare-and-set transitions", () => {
+    test("should allow only one concurrent expected-state transition", async () => {
+      const store = new SQLiteStore(":memory:");
+
+      const results = await Promise.allSettled(
+        Array.from({ length: 5 }, () =>
+          store.setState("test", CircuitState.OPEN, 60, CircuitState.CLOSED)
+        )
+      );
+
+      expect(results).toHaveLength(5);
+      expect(
+        results.map((result) =>
+          result.status === "fulfilled" ? result.value : "rejected"
+        )
+      ).toEqual([true, false, false, false, false]);
+      expect(await store.getState("test")).toBe(CircuitState.OPEN);
+    });
+  });
+
+  describe("audit retention", () => {
+    test("should purge audit events older than the cutoff", () => {
+      const store = new SQLiteStore(":memory:");
+      const now = Math.floor(Date.now() / 1000);
+      const oldTs = now - 10_000;
+
+      store.logEvent("old", "OPEN");
+      store.logEvent("fresh", "OPEN");
+      store.db.run(
+        "UPDATE breaker_events SET ts = ?1 WHERE name = 'old'",
+        [oldTs]
+      );
+
+      expect(store.purgeAuditEvents(now - 1_000)).toBe(1);
+
+      const remaining = store.db
+        .query<{ name: string }, []>(
+          "SELECT name FROM breaker_events ORDER BY name ASC"
+        )
+        .all();
+
+      expect(remaining.map((row) => row.name)).toEqual(["fresh"]);
+    });
+  });
 });

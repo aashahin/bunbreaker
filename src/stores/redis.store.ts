@@ -1,14 +1,9 @@
 import { RedisClient } from "bun";
 import { CircuitState } from "../types";
-import type { BreakerStore, WindowCounts } from "./store.interface";
+import type { BreakerStore, StateReadOptions, WindowCounts } from "./store.interface";
 import type { MemoryStore } from "./memory.store";
 
-const STATE_PREFIX = "bunbreaker:state:";
-const RESET_AT_PREFIX = "bunbreaker:reset-at:";
-const STATE_VERSION_PREFIX = "bunbreaker:state-version:";
-const FAILURES_PREFIX = "bunbreaker:failures:";
-const SUCCESSES_PREFIX = "bunbreaker:successes:";
-const PUBSUB_CHANNEL = "bunbreaker:state-change";
+const DEFAULT_REDIS_KEY_PREFIX = "bunbreaker";
 
 interface RedisStateRecord {
   state: CircuitState;
@@ -18,7 +13,25 @@ interface RedisStateRecord {
 
 const LUA_SET_STATE_IF_FRESHER = `
   local expectedVersion = ARGV[3]
+  local expectedState = ARGV[4]
   local current = redis.call("GET", KEYS[1])
+
+  if expectedState and expectedState ~= "" then
+    local currentState = "CLOSED"
+
+    if current then
+      local ok, decoded = pcall(cjson.decode, current)
+      if ok and decoded["state"] then
+        currentState = decoded["state"]
+      else
+        currentState = current
+      end
+    end
+
+    if currentState ~= expectedState then
+      return {0, current or ""}
+    end
+  end
 
   if expectedVersion and expectedVersion ~= "" then
     if not current then
@@ -136,8 +149,12 @@ export class RedisStore implements BreakerStore {
   private sub: RedisClient | null = null;
   private memoryStore: MemoryStore | null = null;
   private readonly observedVersions = new Map<string, number>();
+  private readonly keyPrefix: string;
+  private readonly pubSubChannel: string;
 
-  constructor(redisUrl: string) {
+  constructor(redisUrl: string, keyPrefix: string = DEFAULT_REDIS_KEY_PREFIX) {
+    this.keyPrefix = normalizeRedisKeyPrefix(keyPrefix);
+    this.pubSubChannel = this.key("state-change");
     this.ops = new RedisClient(redisUrl);
   }
 
@@ -151,7 +168,7 @@ export class RedisStore implements BreakerStore {
     this.sub = await this.ops.duplicate();
 
     // Subscribe to state-change broadcasts from other instances
-    await this.sub.subscribe(PUBSUB_CHANNEL, (message: string) => {
+    await this.sub.subscribe(this.getPubSubChannel(), (message: string) => {
       try {
         const { name, state, resetAt, updatedAt } = JSON.parse(message) as {
           name: string;
@@ -172,7 +189,8 @@ export class RedisStore implements BreakerStore {
             name,
             state,
             resetAt ?? null,
-            updatedAt ?? Date.now()
+            updatedAt ?? Date.now(),
+            "redis"
           );
         }
       } catch {
@@ -182,9 +200,12 @@ export class RedisStore implements BreakerStore {
     });
   }
 
-  async getState(name: string): Promise<CircuitState> {
-    const key = `${STATE_PREFIX}${name}`;
-    const resetAtKey = `${RESET_AT_PREFIX}${name}`;
+  async getState(
+    name: string,
+    options: StateReadOptions = {}
+  ): Promise<CircuitState> {
+    const key = this.key(`state:${name}`);
+    const resetAtKey = this.key(`reset-at:${name}`);
     const value = await this.ops.get(key);
 
     if (!value) {
@@ -204,12 +225,17 @@ export class RedisStore implements BreakerStore {
     this.observedVersions.set(name, record.updatedAt);
 
     if (record.state === CircuitState.OPEN) {
-      if (record.resetAt !== null && Date.now() >= record.resetAt) {
+      if (
+        options.allowAutoHalfOpen !== false &&
+        record.resetAt !== null &&
+        Date.now() >= record.resetAt
+      ) {
         const applied = await this.setStateIfFresh(
           name,
           CircuitState.HALF_OPEN,
           undefined,
-          record.updatedAt
+          record.updatedAt,
+          CircuitState.OPEN
         );
         if (applied) return CircuitState.HALF_OPEN;
 
@@ -226,7 +252,8 @@ export class RedisStore implements BreakerStore {
             name,
             latestRecord.state,
             latestRecord.resetAt,
-            latestRecord.updatedAt
+            latestRecord.updatedAt,
+            "redis"
           );
           return latestRecord.state;
         }
@@ -239,7 +266,8 @@ export class RedisStore implements BreakerStore {
         name,
         CircuitState.OPEN,
         record.resetAt,
-        record.updatedAt
+        record.updatedAt,
+        "redis"
       );
       return CircuitState.OPEN;
     }
@@ -248,7 +276,8 @@ export class RedisStore implements BreakerStore {
       name,
       record.state,
       record.resetAt,
-      record.updatedAt
+      record.updatedAt,
+      "redis"
     );
     return record.state;
   }
@@ -291,9 +320,24 @@ export class RedisStore implements BreakerStore {
   async setState(
     name: string,
     state: CircuitState,
-    ttl?: number
+    ttl?: number,
+    expectedState?: CircuitState
   ): Promise<boolean> {
-    return this.setStateIfFresh(name, state, ttl);
+    return this.setStateIfFresh(name, state, ttl, undefined, expectedState);
+  }
+
+  /**
+   * Record a Redis state version observed through another path, such as the
+   * MemoryStore Pub/Sub cache. This preserves CAS protection when StoreManager
+   * serves a fresh Redis-origin state from memory.
+   */
+  observeVersion(name: string, version: number): void {
+    if (!Number.isFinite(version)) return;
+
+    const current = this.observedVersions.get(name);
+    if (current === undefined || version > current) {
+      this.observedVersions.set(name, version);
+    }
   }
 
   /**
@@ -304,11 +348,16 @@ export class RedisStore implements BreakerStore {
     name: string,
     state: CircuitState,
     ttl?: number,
-    expectedVersion: number | null = this.observedVersions.get(name) ?? null
+    expectedVersion: number | null | undefined = this.observedVersions.get(name) ?? null,
+    expectedState?: CircuitState
   ): Promise<boolean> {
-    const key = `${STATE_PREFIX}${name}`;
-    const resetAtKey = `${RESET_AT_PREFIX}${name}`;
-    const versionKey = `${STATE_VERSION_PREFIX}${name}`;
+    const effectiveExpectedVersion =
+      expectedVersion === undefined
+        ? this.observedVersions.get(name) ?? null
+        : expectedVersion;
+    const key = this.key(`state:${name}`);
+    const resetAtKey = this.key(`reset-at:${name}`);
+    const versionKey = this.key(`state-version:${name}`);
 
     const applied = await this.ops.send("EVAL", [
       LUA_SET_STATE_IF_FRESHER,
@@ -318,7 +367,8 @@ export class RedisStore implements BreakerStore {
       versionKey,
       state,
       String(ttl && ttl > 0 ? ttl * 1000 : 0),
-      expectedVersion === null ? "" : String(expectedVersion),
+      effectiveExpectedVersion === null ? "" : String(effectiveExpectedVersion),
+      expectedState ?? "",
     ]);
 
     const result = Array.isArray(applied) ? applied : null;
@@ -331,7 +381,7 @@ export class RedisStore implements BreakerStore {
 
     // Broadcast the state change so other instances update their MemoryStore
     await this.ops.publish(
-      PUBSUB_CHANNEL,
+      this.getPubSubChannel(),
       JSON.stringify({
         name,
         state: record.state,
@@ -346,7 +396,8 @@ export class RedisStore implements BreakerStore {
         name,
         record.state,
         record.resetAt,
-        record.updatedAt
+        record.updatedAt,
+        "redis"
       );
     }
 
@@ -365,7 +416,7 @@ export class RedisStore implements BreakerStore {
   async incrementFailure(name: string, windowSecs: number): Promise<number> {
     const now = Date.now();
     const windowStart = now - windowSecs * 1000;
-    const key = `${FAILURES_PREFIX}${name}`;
+    const key = this.key(`failures:${name}`);
     const memberId = `${now}-${crypto.randomUUID()}`;
 
     const count = await this.ops.send("EVAL", [
@@ -385,8 +436,8 @@ export class RedisStore implements BreakerStore {
    * Reset both failure and success counts atomically with a single DEL command.
    */
   async resetFailures(name: string): Promise<void> {
-    const failKey = `${FAILURES_PREFIX}${name}`;
-    const successKey = `${SUCCESSES_PREFIX}${name}`;
+    const failKey = this.key(`failures:${name}`);
+    const successKey = this.key(`successes:${name}`);
     // Single DEL command for atomicity — both keys are deleted together
     await this.ops.send("DEL", [failKey, successKey]);
   }
@@ -397,7 +448,7 @@ export class RedisStore implements BreakerStore {
   async incrementSuccess(name: string, windowSecs: number): Promise<void> {
     const now = Date.now();
     const windowStart = now - windowSecs * 1000;
-    const key = `${SUCCESSES_PREFIX}${name}`;
+    const key = this.key(`successes:${name}`);
     const memberId = `${now}-${crypto.randomUUID()}`;
 
     await this.ops.send("EVAL", [
@@ -420,8 +471,8 @@ export class RedisStore implements BreakerStore {
   async getWindowCounts(name: string, windowSecs: number): Promise<WindowCounts> {
     const now = Date.now();
     const windowStart = now - windowSecs * 1000;
-    const failKey = `${FAILURES_PREFIX}${name}`;
-    const successKey = `${SUCCESSES_PREFIX}${name}`;
+    const failKey = this.key(`failures:${name}`);
+    const successKey = this.key(`successes:${name}`);
 
     const result = await this.ops.send("EVAL", [
       LUA_GET_WINDOW_COUNTS,
@@ -446,6 +497,19 @@ export class RedisStore implements BreakerStore {
    */
   getOpsClient(): RedisClient {
     return this.ops;
+  }
+
+  getKey(suffix: string): string {
+    return this.key(suffix);
+  }
+
+  getPubSubChannel(): string {
+    return this.pubSubChannel ?? `${DEFAULT_REDIS_KEY_PREFIX}:state-change`;
+  }
+
+  private key(suffix: string): string {
+    const prefix = this.keyPrefix ?? DEFAULT_REDIS_KEY_PREFIX;
+    return `${prefix}:${suffix.replace(/^:+/g, "")}`;
   }
 
   /**
@@ -485,6 +549,10 @@ const VALID_STATES = new Set(Object.values(CircuitState));
 
 function isValidCircuitState(value: string): value is CircuitState {
   return VALID_STATES.has(value as CircuitState);
+}
+
+function normalizeRedisKeyPrefix(prefix: string): string {
+  return prefix.replace(/:+$/g, "") || DEFAULT_REDIS_KEY_PREFIX;
 }
 
 async function readLegacyResetAt(
